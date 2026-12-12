@@ -2445,6 +2445,63 @@ async fn test_room_subscription() -> Result<(), Error> {
 }
 
 #[async_test]
+async fn test_room_subscriptions_from_independent_callers_are_kept() -> Result<(), Error> {
+    let (_, server, room_list) = new_room_list_service().await?;
+
+    let sync = room_list.sync();
+    let mut sync = pin!(sync);
+
+    let room_id_0 = room_id!("!r0:bar.org");
+    let room_id_1 = room_id!("!r1:bar.org");
+    let room_id_2 = room_id!("!r2:bar.org");
+
+    sync_then_assert_request_and_fake_response! {
+        [server, room_list, sync]
+        assert request >= {},
+        respond with = {
+            "pos": "0",
+            "lists": {
+                ALL_ROOMS: {
+                    "count": 3,
+                },
+            },
+            "rooms": {
+                room_id_0: { "initial": true },
+                room_id_1: { "initial": true },
+                room_id_2: { "initial": true },
+            },
+        },
+    };
+
+    // The room list subscribes to the rooms visible on screen, to preload them.
+    room_list.set_room_subscriptions(&[room_id_0, room_id_1]).await;
+
+    // Independently, the user opens a room, which subscribes to it as well.
+    // `RoomListService` has no additive call, so this is the only way to do it.
+    room_list.set_room_subscriptions(&[room_id_2]).await;
+
+    // The visible rooms should still be subscribed alongside the opened room,
+    // otherwise they lose their preloaded timeline as soon as a room is opened.
+    sync_then_assert_request_and_fake_response! {
+        [server, room_list, sync]
+        assert request >= {
+            "room_subscriptions": {
+                room_id_0: { "timeline_limit": 20 },
+                room_id_1: { "timeline_limit": 20 },
+                room_id_2: { "timeline_limit": 20 },
+            },
+        },
+        respond with = {
+            "pos": "1",
+            "lists": {},
+            "rooms": {},
+        },
+    };
+
+    Ok(())
+}
+
+#[async_test]
 async fn test_remove_and_reset_room_subscriptions() -> Result<(), Error> {
     let (_, server, room_list) = new_room_list_service().await?;
 
