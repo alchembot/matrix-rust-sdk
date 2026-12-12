@@ -167,6 +167,87 @@ async fn test_join_room_by_id() {
 }
 
 #[async_test]
+async fn test_join_room_by_id_marks_dm_even_if_sync_sees_the_join_first() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap().to_owned();
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().room(room_id);
+
+    // Bob invites us to a DM: our own stripped member event has `is_direct`.
+    let own_invite = Raw::new(&json!({
+        "type": "m.room.member",
+        "state_key": own_user_id,
+        "sender": User::Bob,
+        "content": { "membership": "invite", "is_direct": true },
+    }))
+    .unwrap()
+    .cast_unchecked();
+    let room = server
+        .sync_room(&client, InvitedRoomBuilder::new(room_id).add_state_event(own_invite))
+        .await;
+    assert_eq!(room.state(), RoomState::Invited);
+    assert!(room.is_direct().await.unwrap());
+
+    // The homeserver is slow to answer `/join`, as with a join over federation.
+    server
+        .mock_room_join(room_id)
+        .with_delay(Duration::from_millis(500))
+        .ok()
+        .expect(1)
+        .mount()
+        .await;
+    server
+        .mock_get_members()
+        .ok(vec![f.member(own_user_id.clone()).into(), f.member(User::Bob).into()])
+        .mount()
+        .await;
+    server
+        .mock_set_global_account_data(&own_user_id, &GlobalAccountDataEventType::Direct)
+        .ok()
+        .named("m.direct")
+        .mount()
+        .await;
+
+    let join = spawn({
+        let client = client.clone();
+        async move { client.join_room_by_id(room_id.into()).await }
+    });
+
+    // Wait until the `/join` request is in flight.
+    while !server
+        .server()
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.url.path().ends_with("/join"))
+    {
+        sleep(Duration::from_millis(10)).await;
+    }
+
+    // Meanwhile, a sync reports that we joined the room.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_state_event(f.member(own_user_id.clone()))
+                .add_state_event(f.member(User::Bob)),
+        )
+        .await;
+    assert_eq!(room.state(), RoomState::Joined);
+
+    join.await.unwrap().unwrap();
+
+    // The room we were invited to as a DM must have been added to `m.direct`.
+    let set_direct =
+        server.server().received_requests().await.unwrap().iter().any(|r| {
+            r.method.as_str() == "PUT" && r.url.path().ends_with("/account_data/m.direct")
+        });
+    assert!(set_direct, "accepting a DM invite did not add the room to m.direct");
+}
+
+#[async_test]
 async fn test_join_room_by_id_or_alias() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
