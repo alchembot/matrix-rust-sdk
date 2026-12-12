@@ -1361,3 +1361,72 @@ async fn test_reset_identity_cancelled() {
 
     server.verify().await;
 }
+
+#[async_test]
+#[cfg(feature = "sqlite")]
+async fn test_recovery_state_on_restart_uses_the_stored_default_key() {
+    use matrix_sdk::test_utils::mocks::MatrixMockServer;
+    use ruma::events::GlobalAccountDataEventType;
+    use ruma::events::secret_storage::default_key::SecretStorageDefaultKeyEventContent;
+    use tempfile::tempdir;
+
+    const KEY_ID: &str = "yJWwBm2Ts8jHygTBslKpABFyykavhhfA";
+    let tempdir = tempdir().unwrap();
+    let server = MatrixMockServer::new().await;
+
+    // First start: a sync delivers the default secret storage key event, and
+    // the store keeps it.
+    {
+        let client = server
+            .client_builder()
+            .on_builder(|builder| builder.sqlite_store(tempdir.path(), None))
+            .build()
+            .await;
+        client.encryption().wait_for_e2ee_initialization_tasks().await;
+
+        server
+            .mock_sync()
+            .ok(|builder| {
+                builder.add_custom_global_account_data(json!({
+                    "type": "m.secret_storage.default_key",
+                    "content": { "key": KEY_ID },
+                }));
+            })
+            .mock_once()
+            .mount()
+            .await;
+        client.sync_once(Default::default()).await.unwrap();
+
+        let stored = client
+            .account()
+            .account_data::<SecretStorageDefaultKeyEventContent>()
+            .await
+            .unwrap()
+            .expect("the sync should have stored the default key event");
+        assert_eq!(stored.deserialize().unwrap().key_id, KEY_ID);
+    }
+
+    // Second start on the same store. The default key event is already known
+    // locally, so working out the recovery state should not ask the server
+    // for it again.
+    server
+        .mock_get_global_account_data(
+            user_id!("@example:localhost"),
+            &GlobalAccountDataEventType::SecretStorageDefaultKey,
+        )
+        .ok_json(json!({ "key": KEY_ID }))
+        .expect(0)
+        .named("m.secret_storage.default_key account data GET on restart")
+        .mount()
+        .await;
+
+    let client = server
+        .client_builder()
+        .on_builder(|builder| builder.sqlite_store(tempdir.path(), None))
+        .build()
+        .await;
+    client.encryption().wait_for_e2ee_initialization_tasks().await;
+
+    assert_eq!(client.encryption().recovery().state(), RecoveryState::Incomplete);
+    server.server().verify().await;
+}
