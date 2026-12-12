@@ -4954,4 +4954,65 @@ mod tests {
         assert_let!(Ok(supported) = client.is_mutual_rooms_api_supported().await);
         assert!(supported);
     }
+
+    /// The ignored users list arrives with the sync and is kept in the store,
+    /// so reading it should not ask the homeserver for it again.
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_ignored_users_reads_the_synced_list_from_the_store() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+        use ruma::{
+            events::{GlobalAccountDataEventType, ignored_user_list::IgnoredUserListEventContent},
+            user_id,
+        };
+        use serde_json::json;
+
+        let server = MatrixMockServer::new().await;
+        let sdk_client = server
+            .client_builder()
+            .on_builder(|builder| {
+                builder.cross_process_store_config(CrossProcessLockConfig::SingleProcess)
+            })
+            .build()
+            .await;
+
+        server
+            .mock_sync()
+            .ok(|builder| {
+                builder.add_custom_global_account_data(json!({
+                    "type": "m.ignored_user_list",
+                    "content": { "ignored_users": { "@spam:localhost": {} } },
+                }));
+            })
+            .mock_once()
+            .mount()
+            .await;
+        sdk_client.sync_once(Default::default()).await.unwrap();
+        assert!(
+            sdk_client
+                .account()
+                .account_data::<IgnoredUserListEventContent>()
+                .await
+                .unwrap()
+                .is_some(),
+            "the sync should have stored the ignored users list"
+        );
+
+        server
+            .mock_get_global_account_data(
+                user_id!("@example:localhost"),
+                &GlobalAccountDataEventType::IgnoredUserList,
+            )
+            .ok_json(json!({ "ignored_users": { "@spam:localhost": {} } }))
+            .expect(0)
+            .named("m.ignored_user_list account data GET")
+            .mount()
+            .await;
+
+        let client = super::Client::new(sdk_client, None, None, None).await.unwrap();
+
+        assert_eq!(client.ignored_users().await.unwrap(), vec!["@spam:localhost".to_owned()]);
+        server.server().verify().await;
+    }
 }
