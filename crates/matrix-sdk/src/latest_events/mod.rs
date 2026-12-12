@@ -674,7 +674,7 @@ fn local_room_message(body: &str) -> LocalLatestEventValue {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
-    use std::{collections::HashMap, ops::Not, time::Duration};
+    use std::{collections::HashMap, ops::Not, sync::Arc, time::Duration};
 
     use assert_matches::assert_matches;
     use matrix_sdk_base::{
@@ -705,7 +705,8 @@ mod tests {
     use super::{
         LatestEventValue, RegisteredRooms, RemoteLatestEventValue, RoomEventCacheGenericUpdate,
         RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, RoomLatestEvents, RoomSendQueueUpdate,
-        RwLock, SendQueueUpdate, WeakRoom, With, broadcast, listen_to_updates, mpsc,
+        RwLock, SendQueueUpdate, WeakRoom, With, broadcast, compute_latest_events,
+        listen_to_updates, mpsc,
     };
     use crate::{
         latest_events::{LatestEventQueueUpdate, local_room_message},
@@ -1436,6 +1437,127 @@ mod tests {
             );
             assert!(latest_event_queue_receiver.is_empty());
         }
+    }
+
+    /// When `compute_latest_events` receives updates for several rooms at
+    /// once, every `LatestEventValue` of the batch is computed before any of
+    /// them is persisted. Persisting broadcasts a
+    /// `RoomInfoNotableUpdateReasons::LATEST_EVENT` update per room; if
+    /// computing the next room ran between two persists, the broadcasts would
+    /// be spread out in time and a room list subscriber would see one batch
+    /// (and one re-sort) per room instead of one for the whole batch.
+    ///
+    /// The test holds the state store lock, so the first persist blocks, and
+    /// checks that the second room's value is computed in the meantime.
+    #[async_test]
+    async fn test_latest_event_values_of_a_batch_are_computed_before_being_persisted() {
+        let room_id_0 = owned_room_id!("!r0");
+        let room_id_1 = owned_room_id!("!r1");
+        let user_id = user_id!("@mnt_io:matrix.org");
+
+        // Initialise the event cache store with one message per room.
+        let event_cache_store = MemoryStore::new();
+
+        for (room_id, event_id) in
+            [(&room_id_0, owned_event_id!("$ev0")), (&room_id_1, owned_event_id!("$ev1"))]
+        {
+            let event_factory = EventFactory::new().sender(user_id).room(room_id);
+
+            event_cache_store
+                .handle_linked_chunk_updates(
+                    LinkedChunkId::Room(room_id),
+                    vec![
+                        Update::NewItemsChunk {
+                            previous: None,
+                            new: ChunkIdentifier::new(0),
+                            next: None,
+                        },
+                        Update::PushItems {
+                            at: Position::new(ChunkIdentifier::new(0), 0),
+                            items: vec![event_factory.text_msg("hello").event_id(&event_id).into()],
+                        },
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+
+        let client = MockClientBuilder::new(None)
+            .on_builder(move |builder| {
+                builder.store_config(
+                    StoreConfig::new(CrossProcessLockConfig::MultiProcess {
+                        holder_name: "foo".to_owned(),
+                    })
+                    .event_cache_store(event_cache_store),
+                )
+            })
+            .build()
+            .await;
+
+        client.base_client().get_or_create_room(&room_id_0, RoomState::Joined);
+        client.base_client().get_or_create_room(&room_id_1, RoomState::Joined);
+
+        let event_cache = client.event_cache().unwrap();
+
+        // Keep the receiver alive, but don't run `compute_latest_events_task`:
+        // the test calls `compute_latest_events` itself.
+        let (latest_event_queue_sender, _latest_event_queue_receiver) = mpsc::unbounded_channel();
+        let registered_rooms = Arc::new(RegisteredRooms::new(
+            client.downgrade(),
+            event_cache,
+            &latest_event_queue_sender,
+        ));
+
+        // Register both rooms. Their latest event values are `None` for now.
+        for room_id in [&room_id_0, &room_id_1] {
+            let room_latest_events = registered_rooms.for_room(room_id).await.unwrap().unwrap();
+            assert_matches!(
+                room_latest_events.read().await.for_room().get().await,
+                LatestEventValue::None
+            );
+        }
+
+        // Block persisting: `update_and_save_room_info` waits on this lock.
+        let store_guard = client.base_client().state_store_lock().lock().await;
+
+        let compute = tokio::spawn({
+            let registered_rooms = registered_rooms.clone();
+            let updates = vec![
+                LatestEventQueueUpdate::EventCache { room_id: room_id_0.clone() },
+                LatestEventQueueUpdate::EventCache { room_id: room_id_1.clone() },
+            ];
+
+            async move { compute_latest_events(&registered_rooms, &updates).await }
+        });
+
+        // Room 1's value must be computed while room 0's value is waiting to be
+        // persisted.
+        let room_1_computed = timeout(Duration::from_secs(2), async {
+            loop {
+                let value = {
+                    let room_latest_events =
+                        registered_rooms.for_room(&room_id_1).await.unwrap().unwrap();
+                    room_latest_events.read().await.for_room().get().await
+                };
+
+                if matches!(value, LatestEventValue::Remote(_)) {
+                    break;
+                }
+
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+
+        // Unblock persisting in any case, so the task can finish.
+        drop(store_guard);
+        compute.await.unwrap();
+
+        assert!(
+            room_1_computed.is_ok(),
+            "the latest event value of room 1 was not computed while the one of room 0 was \
+             waiting to be persisted: values are computed and persisted one room at a time"
+        );
     }
 
     #[async_test]
