@@ -2283,4 +2283,43 @@ mod tests {
             client.get_pending_key_bundle_details_for_room(known_room_id).await.unwrap().is_none()
         );
     }
+
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_invite_details_are_set_when_the_join_is_only_seen_in_sync() {
+        let alice = user_id!("@alice:localhost");
+        let bob = user_id!("@bob:localhost");
+        let client = logged_in_base_client(Some(alice)).await;
+        let room_id = room_id!("!invited:localhost");
+        let f = EventFactory::new().room(room_id);
+
+        // Bob invites us.
+        let mut sync_builder = SyncResponseBuilder::new();
+        let response = sync_builder
+            .add_invited_room(
+                InvitedRoomBuilder::new(room_id).add_state_event(f.member(bob).invited(alice)),
+            )
+            .build_sync_response();
+        client.receive_sync_response(response).await.unwrap();
+        assert_eq!(client.get_room(room_id).unwrap().state(), RoomState::Invited);
+
+        // The invite is accepted without this client calling `room_joined()`:
+        // the server joined us on our behalf (an approved knock, an auto-join),
+        // so the first thing we see is our own join in the next sync.
+        sync_builder.clear();
+        let response = sync_builder
+            .add_joined_room(
+                matrix_sdk_test::JoinedRoomBuilder::new(room_id).add_state_event(f.member(alice)),
+            )
+            .build_sync_response();
+        client.receive_sync_response(response).await.unwrap();
+        assert_eq!(client.get_room(room_id).unwrap().state(), RoomState::Joined);
+
+        // We accepted Bob's invite, so a key bundle from Bob should be accepted
+        // like it is after `room_joined()`.
+        assert_let!(
+            Ok(Some(details)) = client.get_pending_key_bundle_details_for_room(room_id).await
+        );
+        assert_eq!(details.inviter, bob);
+    }
 }
