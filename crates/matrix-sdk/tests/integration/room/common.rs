@@ -2,14 +2,14 @@ use std::{assert_matches, ops::Not};
 
 use js_int::uint;
 use matrix_sdk::{
-    RoomDisplayName, RoomMemberships,
+    RoomDisplayName, RoomMemberships, RoomState,
     room::RoomMember,
     test_utils::mocks::{MatrixMockServer, RoomContextResponseTemplate},
 };
 use matrix_sdk_base::DmRoomDefinition;
 use matrix_sdk_test::{
     InvitedRoomBuilder, JoinedRoomBuilder, LeftRoomBuilder, TestRoom, TestRoomAlias, User,
-    async_test, bulk_room_members, event_factory::EventFactory,
+    async_test, bulk_room_members, event_factory::EventFactory, stripped_state_event,
 };
 use ruma::{
     event_id,
@@ -657,6 +657,60 @@ async fn test_is_direct() {
     // The room is not direct anymore.
     assert!(room.direct_targets().is_empty());
     assert!(!room.is_direct().await.unwrap());
+}
+
+#[async_test]
+async fn test_is_direct_right_after_accepting_a_direct_invite() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap();
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().default_room();
+
+    // Bob invited us to a direct chat.
+    let room = server
+        .sync_room(
+            &client,
+            InvitedRoomBuilder::new(room_id)
+                .add_state_event(f.member(User::Bob).sender(User::Bob))
+                .add_state_event(stripped_state_event!({
+                    "type": "m.room.member",
+                    "sender": User::Bob.as_str(),
+                    "state_key": own_user_id,
+                    "content": { "membership": "invite", "is_direct": true },
+                })),
+        )
+        .await;
+    assert!(room.is_direct().await.unwrap());
+
+    server.mock_room_join(room_id).ok().expect(1).mount().await;
+    server
+        .mock_get_members()
+        .ok(vec![
+            f.member(own_user_id).sender(own_user_id).into(),
+            f.member(User::Bob).sender(User::Bob).into(),
+        ])
+        .named("members")
+        .mount()
+        .await;
+    server
+        .mock_set_global_account_data(own_user_id, &GlobalAccountDataEventType::Direct)
+        .expect_account_data(f.direct().add_user(User::Bob, room_id).into_content())
+        .ok()
+        .expect(1)
+        .named("set_direct")
+        .mount()
+        .await;
+
+    // Accepting the invite records the room as a DM with Bob in `m.direct`.
+    room.join().await.unwrap();
+    assert_eq!(room.state(), RoomState::Joined);
+
+    // The room is still direct before the `m.direct` account data comes back
+    // in a sync, so that an action taken right after joining (such as
+    // starting a call) treats it as a DM.
+    assert!(room.direct_targets().contains(User::Bob.as_str()));
+    assert!(room.is_direct().await.unwrap());
 }
 
 #[async_test]
