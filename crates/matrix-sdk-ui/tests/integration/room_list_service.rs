@@ -2445,6 +2445,90 @@ async fn test_room_subscription() -> Result<(), Error> {
 }
 
 #[async_test]
+async fn test_room_subscriptions_are_sent_again_after_session_expiry() -> Result<(), Error> {
+    let (_, server, room_list) = new_room_list_service().await?;
+
+    let sync = room_list.sync();
+    let mut sync = pin!(sync);
+
+    let room_id_0 = room_id!("!r0:bar.org");
+
+    sync_then_assert_request_and_fake_response! {
+        [server, room_list, sync]
+        assert request >= {},
+        respond with = {
+            "pos": "0",
+            "lists": {
+                ALL_ROOMS: {
+                    "count": 1,
+                },
+            },
+            "rooms": {
+                room_id_0: {
+                    "initial": true,
+                },
+            },
+        },
+    };
+
+    // The app subscribes to the room it shows.
+    room_list.set_room_subscriptions(&[room_id_0]).await;
+
+    sync_then_assert_request_and_fake_response! {
+        [server, room_list, sync]
+        assert request >= {
+            "room_subscriptions": {
+                room_id_0: {
+                    "timeline_limit": 20,
+                },
+            },
+        },
+        respond with = {
+            "pos": "1",
+            "lists": {},
+            "rooms": {},
+        },
+    };
+
+    // The server forgets the session.
+    sync_then_assert_request_and_fake_response! {
+        [server, room_list, sync]
+        sync matches Some(Err(_)),
+        assert request >= {},
+        respond with = (code 400) {
+            "error": "foo",
+            "errcode": "M_UNKNOWN_POS",
+        },
+    };
+
+    assert!(sync.next().await.is_none());
+
+    // The sync restarts. Nothing told the app its subscription was dropped, so
+    // the new session must still carry it.
+    let sync = room_list.sync();
+    let mut sync = pin!(sync);
+
+    sync_then_assert_request_and_fake_response! {
+        [server, room_list, sync]
+        assert pos None,
+        assert request >= {
+            "room_subscriptions": {
+                room_id_0: {
+                    "timeline_limit": 20,
+                },
+            },
+        },
+        respond with = {
+            "pos": "2",
+            "lists": {},
+            "rooms": {},
+        },
+    };
+
+    Ok(())
+}
+
+#[async_test]
 async fn test_remove_and_reset_room_subscriptions() -> Result<(), Error> {
     let (_, server, room_list) = new_room_list_service().await?;
 
