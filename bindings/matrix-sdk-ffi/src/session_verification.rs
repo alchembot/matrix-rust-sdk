@@ -556,4 +556,154 @@ mod tests {
 
         assert!(slot.read().unwrap().is_none(), "delegate should have detached itself");
     }
+
+    /// Both devices send `m.key.verification.start`, and the other device's
+    /// start arrives while our own `/sendToDevice` is still in flight. The
+    /// other device has the smaller device ID, so its SAS wins and replaces
+    /// ours. Approving must then confirm the winning SAS, the one whose emoji
+    /// are shown, so that the verification completes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn approving_after_a_start_glare_confirms_the_sas_that_won() {
+        use std::{sync::Mutex, time::Duration};
+
+        use matrix_sdk::{
+            Client,
+            encryption::verification::VerificationRequestState,
+            test_utils::{
+                mocks::{MatrixMockServer, encryption::PendingToDeviceMessages},
+                wiremock::{Mock, ResponseTemplate, matchers},
+            },
+        };
+        use ruma::{owned_device_id, owned_user_id};
+
+        let server = MatrixMockServer::new().await;
+        server.mock_crypto_endpoints_preset().await;
+
+        let user_id = owned_user_id!("@alice:example.org");
+        // Our device sorts after the other one, so our start loses the glare.
+        let ours = server
+            .client_builder_for_crypto_end_to_end(&user_id, &owned_device_id!("BBBBBBBBBB"))
+            .build()
+            .await;
+        let other = server
+            .client_builder_for_crypto_end_to_end(&user_id, &owned_device_id!("AAAAAAAAAA"))
+            .build()
+            .await;
+
+        // Upload both devices' keys and let each one learn about the other.
+        server.mock_sync().ok_and_run(&ours, |_| {}).await;
+        server.mock_sync().ok_and_run(&other, |_| {}).await;
+        ours.encryption().bootstrap_cross_signing(None).await.unwrap();
+        server
+            .mock_sync()
+            .ok_and_run(&other, |b| {
+                b.add_change_device(&user_id);
+            })
+            .await;
+
+        let queue: Arc<Mutex<PendingToDeviceMessages>> = Arc::default();
+        let _capture = server.capture_put_to_device_traffic(queue.clone()).await;
+        // Once verified, a device asks all its other devices for secrets; the
+        // capture above only handles messages addressed to one device.
+        let _to_all_devices = Mock::given(matchers::method("PUT"))
+            .and(matchers::path_regex(r"/sendToDevice/"))
+            .and(matchers::body_string_contains(r#""*""#))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .with_priority(1)
+            .mount_as_scoped(server.server())
+            .await;
+
+        // Sync the to-device messages queued for `client`, then sync once more
+        // so that whatever it sends in reply goes out.
+        let deliver = |client: Client| {
+            let (server, queue) = (&server, queue.clone());
+            async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let messages = queue
+                    .lock()
+                    .unwrap()
+                    .get_mut(client.user_id().unwrap())
+                    .and_then(|devices| devices.remove(client.device_id().unwrap()))
+                    .unwrap_or_default();
+                for message in messages {
+                    server
+                        .mock_sync()
+                        .ok_and_run(&client, |b| {
+                            b.add_to_device_event(message.deserialize_as().unwrap());
+                        })
+                        .await;
+                }
+                server.mock_sync().ok_and_run(&client, |_| {}).await;
+            }
+        };
+
+        // The other device requests verification, we accept it.
+        let ours_on_other = other
+            .encryption()
+            .get_device(&user_id, ours.device_id().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let other_request = ours_on_other.request_verification().await.unwrap();
+        deliver(ours.clone()).await;
+
+        let request = ours
+            .encryption()
+            .get_verification_request(&user_id, other_request.flow_id())
+            .await
+            .expect("we received the verification request");
+        let user_identity = ours.encryption().get_user_identity(&user_id).await.unwrap().unwrap();
+        let controller =
+            SessionVerificationController::new(ours.encryption(), user_identity, ours.account());
+        controller.set_ongoing_verification_request(request.clone()).unwrap();
+        request.accept().await.unwrap();
+        deliver(other.clone()).await;
+
+        // The other device starts the SAS first; its start is now on its way to us.
+        other_request.start_sas().await.unwrap().expect("the other device started a SAS");
+
+        // Hold our own start in flight long enough for theirs to arrive.
+        let slow_start = Mock::given(matchers::method("PUT"))
+            .and(matchers::path_regex(r"/sendToDevice/m\.key\.verification\.start/"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({}))
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .with_priority(1)
+            .mount_as_scoped(server.server())
+            .await;
+        let (started, ()) =
+            tokio::join!(controller.start_sas_verification(), deliver(ours.clone()));
+        started.unwrap();
+        drop(slow_start);
+
+        let VerificationRequestState::Transitioned { verification } = request.state() else {
+            panic!("the request should have transitioned to a SAS, it is {:?}", request.state());
+        };
+        let winner = verification.sas().expect("the request uses a SAS");
+
+        // Exchange the keys of the winning SAS, then the other device confirms.
+        deliver(other.clone()).await;
+        deliver(ours.clone()).await;
+        deliver(other.clone()).await;
+        let VerificationRequestState::Transitioned { verification } = other_request.state() else {
+            panic!("the other device's request should use a SAS");
+        };
+        let theirs = verification.sas().unwrap();
+        theirs.confirm().await.unwrap();
+        deliver(ours.clone()).await;
+        assert!(winner.can_be_presented(), "both sides should have exchanged keys");
+
+        // The user compares the emoji and approves on our side.
+        controller.approve_verification().await.unwrap();
+        deliver(other.clone()).await;
+
+        assert!(
+            theirs.is_done(),
+            "approving did not confirm the SAS the request uses, so the other device got no MAC \
+             and is stuck in {:?}",
+            theirs.state()
+        );
+    }
 }
