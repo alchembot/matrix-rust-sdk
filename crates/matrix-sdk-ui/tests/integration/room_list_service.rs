@@ -2477,8 +2477,7 @@ async fn test_room_subscriptions_from_independent_callers_are_kept() -> Result<(
     room_list.set_room_subscriptions(&[room_id_0, room_id_1]).await;
 
     // Independently, the user opens a room, which subscribes to it as well.
-    // `RoomListService` has no additive call, so this is the only way to do it.
-    room_list.set_room_subscriptions(&[room_id_2]).await;
+    room_list.add_room_subscriptions(&[room_id_2]).await;
 
     // The visible rooms should still be subscribed alongside the opened room,
     // otherwise they lose their preloaded timeline as soon as a room is opened.
