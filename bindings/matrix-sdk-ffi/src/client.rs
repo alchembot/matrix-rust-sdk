@@ -2052,9 +2052,10 @@ impl Client {
 
     // Ignored users
 
+    /// Get the ignored users from the copy the sync keeps in the store.
     pub async fn ignored_users(&self) -> Result<Vec<String>, ClientError> {
         if let Some(raw_content) =
-            self.inner.account().fetch_account_data_static::<IgnoredUserListEventContent>().await?
+            self.inner.account().account_data::<IgnoredUserListEventContent>().await?
         {
             let content = raw_content.deserialize()?;
             let user_ids: Vec<String> =
