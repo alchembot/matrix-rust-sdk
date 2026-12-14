@@ -21,8 +21,8 @@ use matrix_sdk::{
         Encryption,
         identities::UserIdentity,
         verification::{
-            CancelInfo as SdkCancelInfo, SasState, SasVerification, VerificationRequest,
-            VerificationRequestState,
+            CancelInfo as SdkCancelInfo, SasState, SasVerification, Verification,
+            VerificationRequest, VerificationRequestState,
         },
     },
     ruma::events::key::verification::VerificationMethod,
@@ -201,6 +201,18 @@ impl SessionVerificationController {
 
         match verification_request.start_sas().await {
             Ok(Some(verification)) => {
+                // The other side's start may have arrived while ours was being
+                // sent and won the tie-break. The request then uses their SAS,
+                // which `listen_to_verification_request_changes` has stored and
+                // accepted, so ours must not replace it.
+                if let VerificationRequestState::Transitioned {
+                    verification: Verification::SasV1(sas),
+                } = verification_request.state()
+                    && !sas.we_started()
+                {
+                    return Ok(());
+                }
+
                 *self.sas_verification.write().unwrap() = Some(verification.clone());
 
                 if let Some(delegate) = Self::current_delegate(&self.delegate) {
