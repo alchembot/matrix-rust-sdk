@@ -2094,8 +2094,21 @@ impl Client {
             && let Some(inviter) =
                 pre_join_room_info.as_ref().and_then(|info| info.inviter.as_ref())
         {
-            crate::room::shared_room_history::maybe_accept_key_bundle(&room, inviter.user_id())
-                .await?;
+            // Run the import as a task of its own, so that it still completes if
+            // the caller stops polling this future once the room is joined.
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            let task_room = room.clone();
+            let inviter = inviter.user_id().to_owned();
+            self.task_monitor().spawn_finite_task("accept room key bundle", async move {
+                let result =
+                    crate::room::shared_room_history::maybe_accept_key_bundle(&task_room, &inviter)
+                        .await;
+                let _ = sender.send(result);
+            });
+
+            if let Ok(result) = receiver.await {
+                result?;
+            }
         }
 
         // Suppress "unused variable" and "unused field" lints
