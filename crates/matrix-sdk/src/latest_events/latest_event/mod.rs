@@ -55,6 +55,10 @@ pub(super) struct LatestEvent {
 
     /// The latest event value.
     current_value: SharedObservable<LatestEventValue, AsyncLock>,
+
+    /// A new value of [`Self::current_value`] that is not persisted yet. See
+    /// [`Self::store_pending`].
+    value_to_store: Option<LatestEventValue>,
 }
 
 impl LatestEvent {
@@ -74,6 +78,7 @@ impl LatestEvent {
                 _thread_id: thread_id.map(ToOwned::to_owned),
                 buffer_of_values_for_local_events: BufferOfValuesForLocalEvents::new(),
                 current_value: SharedObservable::new_async(latest_event_value),
+                value_to_store: None,
             },
             with: is_none,
         }
@@ -210,8 +215,8 @@ impl LatestEvent {
         }
     }
 
-    /// Update [`Self::current_value`], and persist the `new_value` in the
-    /// store.
+    /// Update [`Self::current_value`], and remember to persist the `new_value`
+    /// in the store when [`Self::store_pending`] is called.
     ///
     /// If the `new_value` is [`LatestEventValue::None`], it is accepted: if the
     /// previous latest event value has been redacted and no other candidate has
@@ -261,12 +266,21 @@ impl LatestEvent {
             if do_update {
                 ObservableWriteGuard::set(&mut guard, new_value.clone());
 
-                // Release the write guard over the current value before hitting
-                // the store.
-                drop(guard);
-
-                self.store(new_value).await;
+                self.value_to_store = Some(new_value);
             }
+        }
+    }
+
+    /// Persist the value set by the last update, if it has not been persisted
+    /// yet.
+    ///
+    /// Persisting broadcasts a [`RoomInfoNotableUpdateReasons::LATEST_EVENT`]
+    /// update. Computing the values of a batch of updates first, and persisting
+    /// them afterwards, makes these broadcasts arrive together, so that their
+    /// subscribers (like the room list) can handle them at once.
+    pub async fn store_pending(&mut self) {
+        if let Some(new_value) = self.value_to_store.take() {
+            self.store(new_value).await;
         }
     }
 
@@ -905,6 +919,7 @@ mod tests_latest_event {
             {
                 let mut latest_event = LatestEvent::new(&weak_room, None);
                 latest_event.update_with_event_cache(&room_event_cache, user_id, None).await;
+                latest_event.store_pending().await;
 
                 assert_matches!(
                     latest_event.current_value.get().await,
