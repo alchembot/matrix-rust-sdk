@@ -248,6 +248,56 @@ async fn test_join_room_by_id_marks_dm_even_if_sync_sees_the_join_first() {
 }
 
 #[async_test]
+async fn test_join_room_by_id_marks_dm_even_if_the_join_future_is_dropped() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap().to_owned();
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().room(room_id);
+
+    // Bob invites us to a DM: our own stripped member event has `is_direct`.
+    let own_invite = Raw::new(&json!({
+        "type": "m.room.member",
+        "state_key": own_user_id,
+        "sender": User::Bob,
+        "content": { "membership": "invite", "is_direct": true },
+    }))
+    .unwrap()
+    .cast_unchecked();
+    server.sync_room(&client, InvitedRoomBuilder::new(room_id).add_state_event(own_invite)).await;
+
+    server.mock_room_join(room_id).ok().expect(1).mount().await;
+    // Fetching the members, which comes before the `m.direct` update, is slow.
+    server
+        .mock_get_members()
+        .with_delay(Duration::from_millis(500))
+        .ok(vec![f.member(own_user_id.clone()).into(), f.member(User::Bob).into()])
+        .mount()
+        .await;
+    server
+        .mock_set_global_account_data(&own_user_id, &GlobalAccountDataEventType::Direct)
+        .ok()
+        .named("m.direct")
+        .mount()
+        .await;
+
+    // The caller stops waiting once the room is joined, as a UI does when the
+    // synced join makes it leave its join screen.
+    timeout(Duration::from_millis(200), client.join_room_by_id(room_id.into()))
+        .await
+        .expect_err("the join should still be fetching the members");
+
+    sleep(Duration::from_secs(1)).await;
+
+    // The room we were invited to as a DM must have been added to `m.direct`.
+    let set_direct =
+        server.server().received_requests().await.unwrap().iter().any(|r| {
+            r.method.as_str() == "PUT" && r.url.path().ends_with("/account_data/m.direct")
+        });
+    assert!(set_direct, "dropping the join future lost the m.direct update");
+}
+
+#[async_test]
 async fn test_join_room_by_id_or_alias() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
