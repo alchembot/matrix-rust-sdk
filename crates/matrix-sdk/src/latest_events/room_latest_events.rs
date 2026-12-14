@@ -285,6 +285,16 @@ impl RoomLatestEventsWriteGuard {
         self.inner.for_the_room.update_with_room_info(room, reasons).await;
     }
 
+    /// Persist the values computed by the previous updates, for the room and
+    /// its threads.
+    pub async fn store_pending(&mut self) {
+        self.inner.for_the_room.store_pending().await;
+
+        for latest_event in self.inner.per_thread.values_mut() {
+            latest_event.store_pending().await;
+        }
+    }
+
     /// Back-paginate the room until a suitable latest-event candidate is loaded
     /// into memory or the start of the timeline is reached.
     ///

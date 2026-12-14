@@ -620,7 +620,22 @@ async fn compute_latest_events(
         }
     }
 
+    // First, compute the values of all the updates. Then, persist them. Each
+    // persist broadcasts a room info notable update: doing them back-to-back
+    // lets the room list handle them as one batch instead of one per room.
+    let mut updated_rooms = Vec::new();
+
     for latest_event_queue_update in latest_event_queue_updates {
+        let room_id = match latest_event_queue_update {
+            LatestEventQueueUpdate::EventCache { room_id }
+            | LatestEventQueueUpdate::SendQueue { room_id, .. }
+            | LatestEventQueueUpdate::RoomInfo { room_id, .. } => room_id,
+        };
+
+        if updated_rooms.contains(room_id).not() {
+            updated_rooms.push(room_id.clone());
+        }
+
         match latest_event_queue_update {
             LatestEventQueueUpdate::EventCache { room_id } => {
                 let ControlFlow::Break(mut room_latest_events) =
@@ -651,6 +666,14 @@ async fn compute_latest_events(
 
                 room_latest_events.update_with_room_info(*reasons).await;
             }
+        }
+    }
+
+    for room_id in &updated_rooms {
+        if let ControlFlow::Break(mut room_latest_events) =
+            room_latest_events_write_guard(registered_rooms, room_id).await
+        {
+            room_latest_events.store_pending().await;
         }
     }
 }
