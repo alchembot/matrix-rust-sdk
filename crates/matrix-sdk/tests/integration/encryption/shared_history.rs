@@ -43,18 +43,15 @@ struct Test {
     event_receiver: tokio::sync::oneshot::Receiver<Raw<AnySyncTimelineEvent>>,
 }
 
-/// Sets up the shared-history scenario up to the point where Bob has joined the
-/// room and the bundle info to-device event is ready to be delivered.
-///
-/// Both tests below share this identical preamble:
+/// Sets up the shared-history scenario up to the point where Bob has been
+/// invited and the bundle info to-device event is ready to be delivered:
 ///
 /// - Server + Alice + Bob clients created
 /// - E2EE identities exchanged
 /// - Alice creates an encrypted room and sends a message
 /// - Alice invites Bob, triggering key bundle upload
-/// - Bob syncs the invite and joins
-/// - Bundle details are verified
-async fn setup_shared_history(
+/// - Bob syncs the invite
+async fn setup_shared_history_invited(
     bob_builder_fn: impl FnOnce(matrix_sdk::ClientBuilder) -> matrix_sdk::ClientBuilder,
 ) -> Test {
     let room_id = room_id!("!test:localhost");
@@ -168,10 +165,23 @@ async fn setup_shared_history(
 
     let bob_room = bob.get_room(room_id).expect("Bob should have access to the invited room");
 
-    matrix_mock_server.mock_room_join(room_id).ok().mock_once().named("join").mount().await;
-    bob_room.join().await.expect("Bob should be able to join the room");
+    let bundle_info = bundle_info.await;
 
-    let details = bob
+    Test { matrix_mock_server, alice, bob, bob_room, event_id, bundle, bundle_info, event_receiver }
+}
+
+/// Like [`setup_shared_history_invited`], and then Bob joins the room.
+async fn setup_shared_history(
+    bob_builder_fn: impl FnOnce(matrix_sdk::ClientBuilder) -> matrix_sdk::ClientBuilder,
+) -> Test {
+    let room_id = room_id!("!test:localhost");
+    let test = setup_shared_history_invited(bob_builder_fn).await;
+
+    test.matrix_mock_server.mock_room_join(room_id).ok().mock_once().named("join").mount().await;
+    test.bob_room.join().await.expect("Bob should be able to join the room");
+
+    let details = test
+        .bob
         .get_pending_key_bundle_details_for_room(room_id)
         .await
         .expect("Bob should be able to get the pending key bundle details for the room")
@@ -179,13 +189,11 @@ async fn setup_shared_history(
 
     assert_eq!(
         details.inviter,
-        alice.user_id().unwrap(),
+        test.alice.user_id().unwrap(),
         "We should have recorded that Alice has invited us"
     );
 
-    let bundle_info = bundle_info.await;
-
-    Test { matrix_mock_server, alice, bob, bob_room, event_id, bundle, bundle_info, event_receiver }
+    test
 }
 
 #[async_test]
@@ -280,6 +288,55 @@ async fn test_shared_history_out_of_order() {
         "It's a secret to everybody",
         "The decrypted event should match the message Alice has sent"
     );
+}
+
+/// The key bundle arrives before Bob accepts the invite, and the caller of
+/// `join()` stops waiting once the room is joined but before the bundle has
+/// been downloaded (as a UI does when it navigates away from its join screen).
+/// The bundle should still be imported, without restarting the client.
+#[async_test]
+async fn test_shared_history_join_future_dropped_during_import() {
+    let room_id = room_id!("!test:localhost");
+
+    let Test { matrix_mock_server, bob, bob_room, bundle, bundle_info, .. } =
+        setup_shared_history_invited(|builder| builder).await;
+
+    // Bob receives the bundle info while still invited.
+    matrix_mock_server
+        .mock_sync()
+        .ok_and_run(&bob, |builder| {
+            builder.add_to_device_event(
+                bundle_info
+                    .deserialize_as()
+                    .expect("We should be able to deserialize the bundle info"),
+            );
+        })
+        .await;
+
+    let mut room_key_stream = bob
+        .encryption()
+        .room_keys_received_stream()
+        .await
+        .expect("We should be able to listen to received room keys");
+
+    // The bundle download is slow.
+    matrix_mock_server
+        .mock_authed_media_download()
+        .expect_any_access_token()
+        .with_delay(Duration::from_millis(500))
+        .ok_bytes(bundle)
+        .named("media_download")
+        .mount()
+        .await;
+    matrix_mock_server.mock_room_join(room_id).ok().mock_once().named("join").mount().await;
+
+    // Bob joins, but the caller drops the join future before the import is done.
+    let join = timeout(Duration::from_millis(250), bob_room.join()).await;
+    assert!(join.is_err(), "The join should still be importing the bundle when it is dropped");
+    assert_eq!(bob_room.state(), matrix_sdk::RoomState::Joined, "The room should be joined");
+
+    // The bundle is imported anyway.
+    assert_next_matches_with_timeout!(room_key_stream, 5000, Ok(room_key_infos) => assert_eq!(room_key_infos.len(), 1));
 }
 
 #[cfg(feature = "sqlite")]
