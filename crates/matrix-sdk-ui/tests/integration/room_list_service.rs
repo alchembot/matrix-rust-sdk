@@ -1761,6 +1761,103 @@ async fn test_dynamic_entries_stream() -> Result<(), Error> {
 }
 
 #[async_test]
+async fn test_unchanged_room_in_response_does_not_update_the_room_list() -> Result<(), Error> {
+    let (_client, server, room_list) = new_room_list_service().await?;
+
+    let sync = room_list.sync();
+    let mut sync = pin!(sync);
+
+    let all_rooms = room_list.all_rooms().await?;
+
+    let (stream, dynamic_entries) = all_rooms.entries_with_dynamic_adapters(10);
+    let mut stream = pin!(stream);
+
+    sync_then_assert_request_and_fake_response! {
+        [server, room_list, sync]
+        states = Init => SettingUp,
+        assert request >= {},
+        respond with = {
+            "pos": "0",
+            "lists": {
+                ALL_ROOMS: {
+                    "count": 1,
+                },
+            },
+            "rooms": {
+                "!r0:bar.org": {
+                    "initial": true,
+                    "bump_stamp": 1,
+                    "required_state": [
+                        {
+                            "content": {
+                                "name": "Matrix Foobar"
+                            },
+                            "event_id": "$s0",
+                            "origin_server_ts": 1,
+                            "sender": "@example:bar.org",
+                            "state_key": "",
+                            "type": "m.room.name"
+                        },
+                    ],
+                },
+            },
+        },
+    };
+
+    dynamic_entries.set_filter(Box::new(new_filter_non_left()));
+
+    assert_entries_batch! {
+        [stream]
+        reset [ "!r0:bar.org" ];
+        end;
+    };
+
+    // Let any update triggered by the first response go through.
+    yield_now().await;
+    while stream.next().now_or_never().is_some() {}
+
+    // The server sends the room again, with nothing new in it.
+    sync_then_assert_request_and_fake_response! {
+        [server, room_list, sync]
+        states = SettingUp => Running,
+        assert request >= {},
+        respond with = {
+            "pos": "1",
+            "lists": {
+                ALL_ROOMS: {
+                    "count": 1,
+                },
+            },
+            "rooms": {
+                "!r0:bar.org": {
+                    "bump_stamp": 1,
+                    "required_state": [
+                        {
+                            "content": {
+                                "name": "Matrix Foobar"
+                            },
+                            "event_id": "$s0",
+                            "origin_server_ts": 1,
+                            "sender": "@example:bar.org",
+                            "state_key": "",
+                            "type": "m.room.name"
+                        },
+                    ],
+                },
+            },
+        },
+    };
+
+    yield_now().await;
+
+    // Nothing changed for the room, so the room list must not emit an update
+    // for it.
+    assert_pending!(stream);
+
+    Ok(())
+}
+
+#[async_test]
 async fn test_room_sorting() -> Result<(), Error> {
     let (_client, server, room_list) = new_room_list_service().await?;
 
