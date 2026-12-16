@@ -252,6 +252,10 @@ fn merge_stream_and_receiver(
 
                             add(update);
 
+                            // The updates dropped by a lag are unknown: every
+                            // room must then be refreshed.
+                            let mut lagged = false;
+
                             loop {
                                 use broadcast::error::TryRecvError;
 
@@ -259,6 +263,7 @@ fn merge_stream_and_receiver(
                                     Ok(update) => add(update),
                                     Err(TryRecvError::Lagged(n)) => {
                                         error!(number_of_missed_updates = n, "Lag when receiving room info notable update");
+                                        lagged = true;
                                     }
                                     Err(TryRecvError::Empty | TryRecvError::Closed) => break,
                                 }
@@ -269,10 +274,17 @@ fn merge_stream_and_receiver(
                             // changed as a consequence.
                             let mut indices = BTreeSet::new();
 
-                            for room_id in room_ids {
-                                if let Some(index) = current_values.iter().position(|room| room.room_id() == room_id) {
-                                    current_values[index].refresh_cached_data();
+                            if lagged {
+                                for (index, room) in current_values.iter_mut().enumerate() {
+                                    room.refresh_cached_data();
                                     indices.insert(index);
+                                }
+                            } else {
+                                for room_id in room_ids {
+                                    if let Some(index) = current_values.iter().position(|room| room.room_id() == room_id) {
+                                        current_values[index].refresh_cached_data();
+                                        indices.insert(index);
+                                    }
                                 }
                             }
 
@@ -296,6 +308,23 @@ fn merge_stream_and_receiver(
 
                         Err(RecvError::Lagged(n)) => {
                             error!(number_of_missed_updates = n, "Lag when receiving room info notable update");
+
+                            // The dropped updates are unknown: refresh every
+                            // room, so that none keeps stale data.
+                            for room in current_values.iter_mut() {
+                                room.refresh_cached_data();
+                            }
+
+                            backfill_timestamps(&mut current_values);
+
+                            if !current_values.is_empty() {
+                                yield current_values
+                                    .iter()
+                                    .cloned()
+                                    .enumerate()
+                                    .map(|(index, value)| VectorDiff::Set { index, value })
+                                    .collect();
+                            }
                         }
                     }
                 }
