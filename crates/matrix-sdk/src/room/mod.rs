@@ -3876,6 +3876,10 @@ impl Room {
             event_cache.forget_room(room_id).await?;
         }
 
+        if let Some(latest_events) = self.client.latest_events().await {
+            latest_events.forget_room(room_id).await;
+        }
+
         Ok(())
     }
 
