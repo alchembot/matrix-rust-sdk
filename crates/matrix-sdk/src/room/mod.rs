@@ -6052,4 +6052,31 @@ mod tests {
             .await
             .unwrap_err();
     }
+
+    #[async_test]
+    async fn test_forget_stops_listening_to_latest_events() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = TestRoom::Default;
+        let f = EventFactory::new().sender(client.user_id().unwrap());
+
+        server.mock_room_forget().ok().named("forget").expect(1).mount().await;
+
+        server
+            .sync_room(
+                &client,
+                matrix_sdk_test::LeftRoomBuilder::default()
+                    .add_timeline_event(f.text_msg("Goodbye!")),
+            )
+            .await;
+
+        let latest_events = client.latest_events().await.unwrap();
+        // The sync registers the left room for latest-event computation.
+        assert!(latest_events.is_listening_to_room(room_id.into()).await);
+
+        client.get_room(room_id.into()).unwrap().forget().await.unwrap();
+
+        // A forgotten room must not stay registered for latest-event computation.
+        assert!(!latest_events.is_listening_to_room(room_id.into()).await);
+    }
 }
