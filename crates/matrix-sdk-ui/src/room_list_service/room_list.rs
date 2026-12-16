@@ -667,4 +667,52 @@ mod tests {
 
         assert_eq!(timestamps(&rooms), vec![300, 300, 100]);
     }
+
+    /// When the notable update channel lags, the updates it dropped must not
+    /// be lost: the rooms they were about must still be refreshed.
+    #[async_test]
+    async fn test_merge_stream_and_receiver_reconciles_after_a_lag() {
+        use futures_util::FutureExt as _;
+        use matrix_sdk_base::RoomInfoNotableUpdateReasons;
+
+        let rooms = rooms([(None, 10), (None, 20)]).await;
+
+        // Both rooms get a new recency stamp…
+        for (room, recency_stamp) in rooms.iter().zip([100u64, 200]) {
+            room.inner()
+                .update_room_info(|mut room_info| {
+                    room_info.update_recency_stamp(recency_stamp.into());
+                    (room_info, Default::default())
+                })
+                .await;
+        }
+
+        // … but the channel only has room for one update: the one about `!0`
+        // is dropped, and the receiver lags.
+        let (sender, receiver) = broadcast::channel(1);
+        let stream = merge_stream_and_receiver(rooms.clone(), stream::pending(), receiver);
+        let mut stream = pin!(stream);
+
+        for room in &rooms {
+            sender
+                .send(RoomInfoNotableUpdate {
+                    room_id: room.room_id().to_owned(),
+                    reasons: RoomInfoNotableUpdateReasons::RECENCY_STAMP,
+                })
+                .unwrap();
+        }
+
+        let mut current = rooms;
+
+        while let Some(Some(diffs)) = stream.next().now_or_never() {
+            for diff in diffs {
+                diff.apply(&mut current);
+            }
+        }
+
+        let recency_stamps =
+            current.iter().map(|room| u64::from(room.cached_recency_stamp)).collect::<Vec<_>>();
+
+        assert_eq!(recency_stamps, vec![100, 200]);
+    }
 }
