@@ -163,3 +163,50 @@ impl SyncServiceBuilder {
         }))
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use std::{sync::mpsc, time::Duration};
+
+    use matrix_sdk::{
+        ruma::api::client::sync::sync_events::msc4186, test_utils::mocks::MatrixMockServer,
+    };
+
+    use super::*;
+
+    /// Forwards every state it is called with to a channel.
+    #[derive(Debug)]
+    struct Collector(mpsc::Sender<SyncServiceState>);
+
+    impl SyncServiceStateObserver for Collector {
+        fn on_update(&self, state: SyncServiceState) {
+            let _ = self.0.send(state);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_state_observer_attached_late_gets_the_current_state() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        // The delay stops the service from syncing in a busy loop.
+        server
+            .mock_sliding_sync()
+            .with_delay(Duration::from_millis(50))
+            .ok(msc4186::Response::new("0".to_owned()))
+            .mount()
+            .await;
+
+        let sync_service =
+            SyncServiceBuilder::new(client, None).finish().await.expect("building failed");
+
+        // The service is already running when the observer is attached.
+        sync_service.start().await;
+
+        let (sender, receiver) = mpsc::channel();
+        let _handle = sync_service.state(Box::new(Collector(sender)));
+
+        // The observer has been given the current state by the time `state()`
+        // returns, it doesn't have to wait for the next transition.
+        assert!(matches!(receiver.try_recv(), Ok(SyncServiceState::Running)));
+    }
+}

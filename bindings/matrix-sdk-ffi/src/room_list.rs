@@ -593,3 +593,49 @@ impl From<RumaUnreadNotificationsCount> for UnreadNotificationsCount {
         }
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use std::sync::mpsc;
+
+    use matrix_sdk::{
+        ruma::api::client::sync::sync_events::msc4186, test_utils::mocks::MatrixMockServer,
+    };
+    use matrix_sdk_ui::room_list_service::State;
+
+    use super::*;
+
+    /// Forwards every state it is called with to a channel.
+    #[derive(Debug)]
+    struct Collector(mpsc::Sender<RoomListServiceState>);
+
+    impl RoomListServiceStateListener for Collector {
+        fn on_update(&self, state: RoomListServiceState) {
+            let _ = self.0.send(state);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_state_listener_attached_late_gets_the_current_state() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        server.mock_sliding_sync().ok(msc4186::Response::new("0".to_owned())).mount().await;
+
+        let inner = Arc::new(matrix_sdk_ui::RoomListService::new(client).await.unwrap());
+        let room_list_service = RoomListService { inner: inner.clone(), utd_hook: None };
+
+        // The service is already running when the listener is attached: it gets
+        // there in two syncs, `Init` -> `SettingUp` -> `Running`.
+        let mut sync = pin!(inner.sync());
+        sync.next().await.unwrap().unwrap();
+        sync.next().await.unwrap().unwrap();
+        assert_eq!(inner.state().get(), State::Running);
+
+        let (sender, receiver) = mpsc::channel();
+        let _handle = room_list_service.state(Box::new(Collector(sender)));
+
+        // The listener has been given the current state by the time `state()`
+        // returns, it doesn't have to wait for the next transition.
+        assert!(matches!(receiver.try_recv(), Ok(RoomListServiceState::Running)));
+    }
+}
