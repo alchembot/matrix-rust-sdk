@@ -216,6 +216,16 @@ impl LatestEvents {
         Ok(Some(latest_event.subscribe().await))
     }
 
+    /// Trigger a computation of the latest events of a room, from the Event
+    /// Cache. Nothing happens if the room isn't registered.
+    pub(crate) fn trigger_computation(&self, room_id: OwnedRoomId) {
+        let _ = self
+            .state
+            .registered_rooms
+            .latest_event_queue_sender
+            .send(LatestEventQueueUpdate::EventCache { room_id });
+    }
+
     /// Forget a room.
     ///
     /// It means that [`LatestEvents`] will stop listening to updates for the
@@ -288,11 +298,11 @@ impl RegisteredRooms {
             event_cache: &EventCache,
             latest_event_queue_sender: &mpsc::UnboundedSender<LatestEventQueueUpdate>,
         ) {
+            let weak_room = WeakRoom::new(weak_client.clone(), room_id.to_owned());
+            let is_room_known = weak_room.get().is_some();
+
             let (room_latest_events, is_latest_event_value_none) =
-                With::unzip(RoomLatestEvents::new(
-                    WeakRoom::new(weak_client.clone(), room_id.to_owned()),
-                    event_cache,
-                ));
+                With::unzip(RoomLatestEvents::new(weak_room, event_cache));
 
             // Insert the new `RoomLatestEvents`.
             rooms.insert(room_id.to_owned(), room_latest_events);
@@ -303,7 +313,11 @@ impl RegisteredRooms {
             // system has migrated to a new version and the `LatestEventValue`
             // has been erased, while it is still possible to compute a correct
             // value.
-            if is_latest_event_value_none {
+            //
+            // If the room is unknown, the computation can only fail. It happens
+            // when a sync response is about to create the room: the sync triggers
+            // the computation once the response has been processed.
+            if is_latest_event_value_none && is_room_known {
                 let _ = latest_event_queue_sender
                     .send(LatestEventQueueUpdate::EventCache { room_id: room_id.to_owned() });
             }
@@ -1467,6 +1481,68 @@ mod tests {
             );
             assert!(latest_event_queue_receiver.is_empty());
         }
+    }
+
+    #[async_test]
+    async fn test_latest_event_value_is_initialized_for_a_room_the_sync_creates() {
+        let room_id = owned_room_id!("!r0");
+        let user_id = user_id!("@mnt_io:matrix.org");
+        let event_factory = EventFactory::new().sender(user_id).room(&room_id);
+        let event_id_0 = event_id!("$ev0");
+
+        // The event cache store already has an event for the room, but the
+        // state store doesn't know the room, e.g. after the state store has
+        // been cleared.
+        let event_cache_store = MemoryStore::new();
+        event_cache_store
+            .handle_linked_chunk_updates(
+                LinkedChunkId::Room(&room_id),
+                vec![
+                    Update::NewItemsChunk {
+                        previous: None,
+                        new: ChunkIdentifier::new(0),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(0), 0),
+                        items: vec![event_factory.text_msg("hello").event_id(event_id_0).into()],
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let server = MatrixMockServer::new().await;
+        let client = server
+            .client_builder()
+            .on_builder(move |builder| {
+                builder.store_config(
+                    StoreConfig::new(CrossProcessLockConfig::MultiProcess {
+                        holder_name: "foo".to_owned(),
+                    })
+                    .event_cache_store(event_cache_store),
+                )
+            })
+            .build()
+            .await;
+
+        let latest_events = client.latest_events().await.unwrap();
+
+        // The sync registers the rooms of a response before processing it, so a
+        // room can be registered before the client knows it. Let the initial
+        // computation run at that point, as it does when processing the response
+        // yields (e.g. on a sqlite store).
+        let mut latest_event_stream =
+            latest_events.listen_and_subscribe_to_room(&room_id).await.unwrap().unwrap();
+        sleep(Duration::from_millis(100)).await;
+
+        // The room is created by a sync, with no new timeline event.
+        server.sync_room(&client, JoinedRoomBuilder::new(&room_id)).await;
+
+        // The latest event value must be computed from the event cache, as it is
+        // for a room that existed before the sync.
+        sleep(Duration::from_millis(200)).await;
+        assert_matches!(latest_event_stream.next_now().await, LatestEventValue::Remote(_));
     }
 
     #[async_test]

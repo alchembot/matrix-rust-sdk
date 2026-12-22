@@ -27,7 +27,10 @@ use tokio::sync::MutexGuard;
 use tracing::error;
 
 use super::{SlidingSync, SlidingSyncBuilder};
-use crate::{Client, Result, sync::subscribe_to_room_latest_events};
+use crate::{
+    Client, Result,
+    sync::{compute_new_room_latest_events, subscribe_to_room_latest_events},
+};
 
 /// The connection ID of the dedicated sliding sync connection used by
 /// [`Client::has_encrypted_rooms`].
@@ -342,11 +345,13 @@ pub(crate) struct SlidingSyncResponseProcessor {
     client: Client,
     to_device_events: Vec<ProcessedToDeviceEvent>,
     response: Option<SyncResponse>,
+    /// The rooms the response creates, see [`subscribe_to_room_latest_events`].
+    new_rooms: Vec<OwnedRoomId>,
 }
 
 impl SlidingSyncResponseProcessor {
     pub fn new(client: Client) -> Self {
-        Self { client, to_device_events: Vec::new(), response: None }
+        Self { client, to_device_events: Vec::new(), response: None, new_rooms: Vec::new() }
     }
 
     #[cfg(feature = "e2e-encryption")]
@@ -387,7 +392,7 @@ impl SlidingSyncResponseProcessor {
         requested_required_states: &RequestedRequiredStates,
         state_store_guard: &MutexGuard<'_, ()>,
     ) -> Result<()> {
-        subscribe_to_room_latest_events(&self.client, response.rooms.keys()).await;
+        self.new_rooms = subscribe_to_room_latest_events(&self.client, response.rooms.keys()).await;
 
         let previously_joined_rooms = self
             .client
@@ -440,6 +445,8 @@ impl SlidingSyncResponseProcessor {
         if let Some(event_cache) = self.client.event_cache() {
             Box::pin(event_cache.handle_room_updates(response.rooms.clone())).await?;
         }
+
+        compute_new_room_latest_events(&self.client, self.new_rooms).await;
 
         // Finally, let's call the sync response handler.
         self.client.call_sync_response_handlers(&response).await?;

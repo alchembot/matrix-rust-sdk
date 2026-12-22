@@ -151,7 +151,7 @@ impl Client {
         &self,
         response: sync_events::v3::Response,
     ) -> Result<BaseSyncResponse> {
-        subscribe_to_room_latest_events(
+        let new_rooms = subscribe_to_room_latest_events(
             self,
             response.rooms.join.keys().chain(response.rooms.leave.keys()),
         )
@@ -168,6 +168,8 @@ impl Client {
         if let Some(event_cache) = self.event_cache() {
             Box::pin(event_cache.handle_room_updates(response.rooms.clone())).await?;
         }
+
+        compute_new_room_latest_events(self, new_rooms).await;
 
         // Finally, let's call the sync response handler.
         self.call_sync_response_handlers(&response).await?;
@@ -373,16 +375,42 @@ impl Client {
 ///
 /// That way, the latest event is computed and updated for all rooms receiving
 /// an update from the sync.
+///
+/// It returns the rooms the client doesn't know yet. Their latest event cannot
+/// be computed until the response is processed: they must then be passed to
+/// [`compute_new_room_latest_events`].
 #[instrument(skip_all)]
-pub(crate) async fn subscribe_to_room_latest_events<'a, R>(client: &'a Client, room_ids: R)
+pub(crate) async fn subscribe_to_room_latest_events<'a, R>(
+    client: &'a Client,
+    room_ids: R,
+) -> Vec<OwnedRoomId>
 where
     R: Iterator<Item = &'a OwnedRoomId>,
 {
+    let mut new_rooms = Vec::new();
+
     if let Some(latest_events) = client.latest_events().await {
         for room_id in room_ids {
+            if client.get_room(room_id).is_none() {
+                new_rooms.push(room_id.clone());
+            }
+
             if let Err(error) = latest_events.listen_to_room(room_id).await {
                 error!(?error, ?room_id, "Failed to listen to the latest event for this room");
             }
+        }
+    }
+
+    new_rooms
+}
+
+/// Compute the latest event of the rooms a sync response has created, as
+/// returned by [`subscribe_to_room_latest_events`].
+#[instrument(skip_all)]
+pub(crate) async fn compute_new_room_latest_events(client: &Client, new_rooms: Vec<OwnedRoomId>) {
+    if let Some(latest_events) = client.latest_events().await {
+        for room_id in new_rooms {
+            latest_events.trigger_computation(room_id);
         }
     }
 }
