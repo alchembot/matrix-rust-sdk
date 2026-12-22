@@ -297,6 +297,10 @@ impl SyncTaskSupervisor {
                 if stop_room_list {
                     if let Err(err) = room_list_service.stop_sync() {
                         warn!(?report, "unable to stop room list service: {err:#}");
+                        // Nobody received the stop request: the task either hasn't
+                        // started to sync yet or is already done. Abort it, otherwise
+                        // it would start to sync and we would wait for it forever.
+                        room_list_task.abort();
                     }
 
                     if report.has_expired() {
@@ -304,13 +308,17 @@ impl SyncTaskSupervisor {
                     }
                 }
 
-                if let Err(err) = room_list_task.await {
+                if let Err(err) = room_list_task.await
+                    && !err.is_cancelled()
+                {
                     error!("when awaiting room list service: {err:#}");
                 }
 
                 if stop_encryption {
                     if let Err(err) = encryption_sync.stop_sync() {
                         warn!(?report, "unable to stop encryption sync: {err:#}");
+                        // Same as for the room list task above.
+                        encryption_sync_task.abort();
                     }
 
                     if report.has_expired() {
@@ -318,7 +326,9 @@ impl SyncTaskSupervisor {
                     }
                 }
 
-                if let Err(err) = encryption_sync_task.await {
+                if let Err(err) = encryption_sync_task.await
+                    && !err.is_cancelled()
+                {
                     error!("when awaiting encryption sync: {err:#}");
                 }
 
