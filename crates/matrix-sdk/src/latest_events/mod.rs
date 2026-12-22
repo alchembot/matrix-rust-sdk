@@ -216,6 +216,16 @@ impl LatestEvents {
         Ok(Some(latest_event.subscribe().await))
     }
 
+    /// Trigger a computation of the latest events of a room, from the Event
+    /// Cache. Nothing happens if the room isn't registered.
+    pub(crate) fn trigger_computation(&self, room_id: OwnedRoomId) {
+        let _ = self
+            .state
+            .registered_rooms
+            .latest_event_queue_sender
+            .send(LatestEventQueueUpdate::EventCache { room_id });
+    }
+
     /// Forget a room.
     ///
     /// It means that [`LatestEvents`] will stop listening to updates for the
@@ -288,11 +298,11 @@ impl RegisteredRooms {
             event_cache: &EventCache,
             latest_event_queue_sender: &mpsc::UnboundedSender<LatestEventQueueUpdate>,
         ) {
+            let weak_room = WeakRoom::new(weak_client.clone(), room_id.to_owned());
+            let is_room_known = weak_room.get().is_some();
+
             let (room_latest_events, is_latest_event_value_none) =
-                With::unzip(RoomLatestEvents::new(
-                    WeakRoom::new(weak_client.clone(), room_id.to_owned()),
-                    event_cache,
-                ));
+                With::unzip(RoomLatestEvents::new(weak_room, event_cache));
 
             // Insert the new `RoomLatestEvents`.
             rooms.insert(room_id.to_owned(), room_latest_events);
@@ -303,7 +313,12 @@ impl RegisteredRooms {
             // system has migrated to a new version and the `LatestEventValue`
             // has been erased, while it is still possible to compute a correct
             // value.
-            if is_latest_event_value_none {
+            //
+            // If the room is unknown, the computation can only fail. It happens
+            // when a sync response is about to create the room: the sync
+            // triggers the computation once the response has been
+            // processed.
+            if is_latest_event_value_none && is_room_known {
                 let _ = latest_event_queue_sender
                     .send(LatestEventQueueUpdate::EventCache { room_id: room_id.to_owned() });
             }

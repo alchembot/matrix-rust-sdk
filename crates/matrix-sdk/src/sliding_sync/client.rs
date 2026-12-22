@@ -27,7 +27,10 @@ use tokio::sync::MutexGuard;
 use tracing::error;
 
 use super::{SlidingSync, SlidingSyncBuilder};
-use crate::{Client, Result, sync::subscribe_to_room_latest_events};
+use crate::{
+    Client, Result,
+    sync::{compute_new_room_latest_events, subscribe_to_room_latest_events},
+};
 
 /// The connection ID of the dedicated sliding sync connection used by
 /// [`Client::has_encrypted_rooms`].
@@ -342,11 +345,13 @@ pub(crate) struct SlidingSyncResponseProcessor {
     client: Client,
     to_device_events: Vec<ProcessedToDeviceEvent>,
     response: Option<SyncResponse>,
+    /// The rooms the response creates, see [`subscribe_to_room_latest_events`].
+    new_rooms: Vec<OwnedRoomId>,
 }
 
 impl SlidingSyncResponseProcessor {
     pub fn new(client: Client) -> Self {
-        Self { client, to_device_events: Vec::new(), response: None }
+        Self { client, to_device_events: Vec::new(), response: None, new_rooms: Vec::new() }
     }
 
     #[cfg(feature = "e2e-encryption")]
@@ -387,7 +392,7 @@ impl SlidingSyncResponseProcessor {
         requested_required_states: &RequestedRequiredStates,
         state_store_guard: &MutexGuard<'_, ()>,
     ) -> Result<()> {
-        subscribe_to_room_latest_events(&self.client, response.rooms.keys()).await;
+        self.new_rooms = subscribe_to_room_latest_events(&self.client, response.rooms.keys()).await;
 
         let previously_joined_rooms = self
             .client
@@ -440,6 +445,8 @@ impl SlidingSyncResponseProcessor {
         if let Some(event_cache) = self.client.event_cache() {
             Box::pin(event_cache.handle_room_updates(response.rooms.clone())).await?;
         }
+
+        compute_new_room_latest_events(&self.client, self.new_rooms).await;
 
         // Finally, let's call the sync response handler.
         self.client.call_sync_response_handlers(&response).await?;
@@ -577,6 +584,7 @@ mod tests {
     use crate::{
         SlidingSyncList, SlidingSyncMode,
         error::Result,
+        latest_events::LatestEventValue,
         sliding_sync::{VersionBuilderError, client::SlidingSyncResponseProcessor, http},
         test_utils::{client::MockClientBuilder, mocks::MatrixMockServer},
     };
@@ -965,6 +973,69 @@ mod tests {
         assert!(client.latest_events().await.unwrap().is_listening_to_room(room_id).await);
 
         Ok(())
+    }
+
+    #[async_test]
+    async fn test_latest_event_of_a_new_invite_is_not_erased() {
+        use ruma::api::client::sync::sync_events::msc4186 as http;
+
+        let client = MockClientBuilder::new(None).build().await;
+        let own_user_id = client.user_id().unwrap();
+        let room_id = room_id!("!r:e.uk");
+
+        // Let the tasks computing the latest events subscribe to the updates.
+        let mut latest_event_stream = client
+            .latest_events()
+            .await
+            .unwrap()
+            .listen_and_subscribe_to_room(room_id)
+            .await
+            .unwrap()
+            .unwrap();
+        yield_now().await;
+
+        // A sliding sync response contains an invite to a room the client
+        // doesn't know.
+        let invite = EventFactory::new()
+            .room(room_id)
+            .member(user_id!("@u:h.uk"))
+            .invited(own_user_id)
+            .into_raw();
+        let room = assign!(http::response::Room::new(), { invite_state: Some(vec![invite]) });
+        let mut response = http::Response::new("5".to_owned());
+        response.rooms.insert(room_id.to_owned(), room);
+
+        let mut processor = SlidingSyncResponseProcessor::new(client.clone());
+        {
+            let state_store_guard = client.base_client().state_store_lock().lock().await;
+            processor
+                .handle_room_response(
+                    &response,
+                    &RequestedRequiredStates::default(),
+                    &state_store_guard,
+                )
+                .await
+                .expect("Failed to process sync");
+        }
+
+        // The latest event is computed before the end of the sync.
+        assert_matches!(
+            latest_event_stream.next().await,
+            Some(LatestEventValue::RemoteInvite { .. })
+        );
+
+        processor.process_and_take_response().await.expect("Failed to finish processing sync");
+
+        // Let the tasks computing the latest events run.
+        for _ in 0..10 {
+            yield_now().await;
+        }
+
+        // It is still there.
+        assert_matches!(
+            latest_event_stream.next_now().await,
+            LatestEventValue::RemoteInvite { .. }
+        );
     }
 
     #[async_test]
