@@ -779,6 +779,37 @@ mod tests {
     }
 
     #[async_test]
+    async fn test_registering_an_unknown_room_does_not_trigger_a_computation() {
+        let room_id = room_id!("!r0");
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        let (latest_event_queue_sender, latest_event_queue_receiver) = mpsc::unbounded_channel();
+        let registered_rooms = RegisteredRooms::new(
+            client.downgrade(),
+            client.event_cache().unwrap(),
+            &latest_event_queue_sender,
+        );
+
+        // The rooms of a sync response are registered before the response is
+        // processed, so the client doesn't know a new room at this point.
+        assert!(client.get_room(room_id).is_none());
+        assert!(registered_rooms.for_room(room_id).await.unwrap().is_some());
+
+        // The latest event cannot be computed for an unknown room: no
+        // computation must be triggered.
+        assert!(latest_event_queue_receiver.is_empty());
+
+        // A known room without a value does trigger a computation.
+        registered_rooms.forget_room(room_id).await;
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        assert!(registered_rooms.for_room(room_id).await.unwrap().is_some());
+
+        assert!(latest_event_queue_receiver.is_empty().not());
+    }
+
+    #[async_test]
     async fn test_forget_room() {
         let room_id_0 = room_id!("!r0");
         let room_id_1 = room_id!("!r1");
