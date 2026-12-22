@@ -526,6 +526,61 @@ mod tests {
         );
     }
 
+    /// A room with nothing to show must not have its whole history downloaded
+    /// to look for a latest event.
+    #[async_test]
+    async fn test_backfill_without_a_candidate_does_not_walk_the_whole_history() {
+        /// Pages of history behind the gap, none of which has a candidate.
+        const PAGES: usize = 60;
+        /// A read-receipt backfill, capped at 20 pages, runs for the same room.
+        /// Leave as many for the latest event.
+        const MAX_EXPECTED_PAGES: usize = 40;
+
+        let room_id = room_id!("!r0");
+
+        let server = MatrixMockServer::new().await;
+        let client = client_with_a_gap(&server, room_id).await;
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+
+        // Reactions only, as in a room where only a bot is active.
+        let f = EventFactory::new().room(room_id).sender(user_id!("@bot:example.org"));
+        for page in 0..PAGES {
+            let from = if page == 0 { "prev_batch".to_owned() } else { format!("page_{page}") };
+            let event_id = EventId::parse(format!("$reaction_{page}")).unwrap();
+            let mut response = RoomMessagesResponseTemplate::default()
+                .events(vec![f.reaction(event_id!("$unknown"), "+1").event_id(&event_id)]);
+            if page + 1 < PAGES {
+                response = response.end_token(format!("page_{}", page + 1));
+            }
+            server.mock_room_messages().match_from(&from).ok(response).mount().await;
+        }
+
+        let weak_room = WeakRoom::new(client.downgrade(), room_id.to_owned());
+        let room_latest_events = RoomLatestEvents::new(weak_room, client.event_cache().unwrap());
+        let mut updates = client.event_cache().unwrap().subscribe_to_room_generic_updates();
+
+        // A single computation, never repeated: it's one backfill run.
+        room_latest_events.write().await.update_with_event_cache().await;
+
+        // Each page emits an update. Wait for the run to go quiet.
+        while timeout(Duration::from_millis(500), updates.recv()).await.is_ok() {}
+
+        let loaded = server
+            .server()
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path().ends_with("/messages"))
+            .count();
+
+        assert!(loaded > 0, "the backfill should have started");
+        assert!(
+            loaded <= MAX_EXPECTED_PAGES,
+            "loaded {loaded} of the {PAGES} pages of a room without a candidate"
+        );
+    }
+
     /// The stored chunks read past the in-memory ones are capped.
     #[async_test]
     async fn test_rfind_map_event_until_gap_by_reads_at_most_max_stored_chunks() {
