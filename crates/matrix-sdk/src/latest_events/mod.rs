@@ -70,7 +70,11 @@ use room_latest_events::{RoomLatestEvents, RoomLatestEventsWriteGuard};
 use ruma::{EventId, OwnedRoomId, RoomId};
 use tokio::{
     select,
-    sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, broadcast, mpsc},
+    sync::{
+        RwLock, RwLockReadGuard, RwLockWriteGuard,
+        broadcast::{self, error::RecvError},
+        mpsc,
+    },
 };
 use tracing::{info, warn};
 
@@ -520,6 +524,8 @@ async fn listen_to_updates(
                         room_id
                     });
                 }
+            } else if let Err(RecvError::Lagged(num_skipped)) = room_event_cache_generic_update {
+                warn!(num_skipped, "Lagged behind `event_cache_generic_updates`");
             } else {
                 warn!("`event_cache_generic_updates` channel has been closed");
 
@@ -535,6 +541,8 @@ async fn listen_to_updates(
                         update
                     });
                 }
+            } else if let Err(RecvError::Lagged(num_skipped)) = send_queue_generic_update {
+                warn!(num_skipped, "Lagged behind `send_queue_generic_updates`");
             } else {
                 warn!("`send_queue_generic_updates` channel has been closed");
 
@@ -564,6 +572,8 @@ async fn listen_to_updates(
                         reasons,
                     });
                 }
+            } else if let Err(RecvError::Lagged(num_skipped)) = room_info_update {
+                warn!(num_skipped, "Lagged behind `room_info_updates`");
             } else {
                 warn!("`room_info_updates` channel has been closed");
 
