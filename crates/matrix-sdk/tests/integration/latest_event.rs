@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use assert_matches::assert_matches;
 use matrix_sdk::{
     cross_process_lock::CrossProcessLockConfig,
@@ -7,9 +9,9 @@ use matrix_sdk::{
     test_utils::mocks::MatrixMockServer,
 };
 use matrix_sdk_base::event_cache::store::{EventCacheStore, MemoryStore};
-use matrix_sdk_test::{TestRoom, User, async_test, event_factory::EventFactory};
-use ruma::event_id;
-use tokio::task::yield_now;
+use matrix_sdk_test::{JoinedRoomBuilder, TestRoom, User, async_test, event_factory::EventFactory};
+use ruma::{OwnedRoomId, event_id};
+use tokio::{task::yield_now, time::timeout};
 
 #[async_test]
 async fn test_latest_event_is_recomputed_when_a_user_is_ignored() {
@@ -90,4 +92,58 @@ async fn test_latest_event_is_recomputed_when_a_user_is_ignored() {
 
     // The latest event is reset to `None` because the room has been cleared.
     assert_matches!(latest_event_stream.next().await, Some(LatestEventValue::None));
+}
+
+#[async_test]
+async fn test_latest_event_is_updated_after_a_sync_with_many_rooms() {
+    let room_id = TestRoom::Default;
+    let event_id = event_id!("$ev0");
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    // Receive more rooms in a single sync than the channel of the room info
+    // notable updates can hold (500).
+    server
+        .mock_sync()
+        .ok_and_run(&client, |sync_builder| {
+            sync_builder.add_joined_room(JoinedRoomBuilder::default());
+
+            for nth in 0..600 {
+                let room_id = OwnedRoomId::try_from(format!("!r{nth}:localhost")).unwrap();
+                sync_builder.add_joined_room(JoinedRoomBuilder::new(room_id));
+            }
+        })
+        .await;
+
+    let mut latest_event_stream = client
+        .latest_events()
+        .await
+        .unwrap()
+        .listen_and_subscribe_to_room(room_id.into())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Let the task listening to the updates catch up.
+    yield_now().await;
+
+    // Now, one room receives a message.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default().add_timeline_event(
+                EventFactory::new().text_msg("hello").sender(User::Alice).event_id(event_id),
+            ),
+        )
+        .await;
+
+    // It becomes the latest event of the room.
+    let latest_event = timeout(Duration::from_secs(5), latest_event_stream.next())
+        .await
+        .expect("the latest event must be updated");
+
+    assert_matches!(latest_event, Some(LatestEventValue::Remote(event)) => {
+        assert_eq!(event.event_id(), Some(event_id));
+    });
 }
