@@ -26,7 +26,12 @@ use ruma::{
 use serde_json::{Value, json};
 use stream_assert::{assert_next_matches, assert_pending};
 use tempfile::TempDir;
-use tokio::{spawn, sync::Barrier, task::yield_now, time::sleep};
+use tokio::{
+    spawn,
+    sync::Barrier,
+    task::yield_now,
+    time::{sleep, timeout},
+};
 
 use crate::timeline::sliding_sync::{assert_timeline_stream, timeline_event};
 
@@ -2922,6 +2927,110 @@ async fn test_room_latest_event() -> Result<(), Error> {
 
     // The latest event has been updated.
     assert_matches!(room.latest_event().await, LatestEventValue::Local { .. });
+
+    Ok(())
+}
+
+#[async_test]
+async fn test_rooms_with_new_events_in_one_sync_are_sorted_together() -> Result<(), Error> {
+    const NUMBER_OF_ROOMS: u64 = 12;
+
+    // A persistent store: with the in-memory one, saving a room does not give the
+    // reader below a chance to run.
+    let store_path = TempDir::new().unwrap();
+    let (server, room_list) = new_persistent_room_list_service(store_path.path()).await?;
+    server.mock_room_state_encryption().plain().mount().await;
+
+    // One new message in every room. `timestamp` gives the one of the n-th room.
+    let rooms = |sync: &str, timestamp: fn(u64) -> u64| -> Value {
+        (0..NUMBER_OF_ROOMS)
+            .map(|nth| {
+                let room = json!({
+                    "initial": sync == "first",
+                    "bump_stamp": timestamp(nth),
+                    "timeline": [{
+                        "event_id": format!("${sync}-{nth}"),
+                        "sender": "@alice:bar.org",
+                        "type": "m.room.message",
+                        "origin_server_ts": timestamp(nth),
+                        "content": { "msgtype": "m.text", "body": "hello" },
+                    }],
+                });
+                (format!("!r{nth}:bar.org"), room)
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+
+    let all_rooms = room_list.all_rooms().await?;
+    let (batches_sender, mut batches) = tokio::sync::mpsc::unbounded_channel();
+
+    // Read the room list from another task, like an app does while it syncs.
+    let _reader = spawn(async move {
+        let (stream, dynamic_entries) = all_rooms.entries_with_dynamic_adapters(100);
+        dynamic_entries.set_filter(Box::new(new_filter_non_left()));
+        let mut stream = pin!(stream);
+
+        while let Some(batch) = stream.next().await {
+            batches_sender.send(batch).unwrap();
+        }
+    });
+
+    let sync = room_list.sync();
+    let mut sync = pin!(sync);
+    let mut list = imbl::Vector::new();
+
+    // The last room is the most recent one.
+    sync_then_assert_request_and_fake_response! {
+        [server, room_list, sync]
+        assert request >= {},
+        respond with = {
+            "pos": "0",
+            "lists": { ALL_ROOMS: { "count": NUMBER_OF_ROOMS } },
+            "rooms": rooms("first", |nth| 1000 + nth),
+        },
+    };
+
+    // Wait for the room list to be quiet.
+    while let Ok(batch) = timeout(Duration::from_secs(1), batches.recv()).await {
+        batch.unwrap().into_iter().for_each(|diff| diff.apply(&mut list));
+    }
+
+    assert_eq!(list[0].room_id(), "!r11:bar.org");
+
+    // Every room receives a message, and the first room is now the most recent.
+    sync_then_assert_request_and_fake_response! {
+        [server, room_list, sync]
+        assert request >= {},
+        respond with = {
+            "pos": "1",
+            "lists": {},
+            "rooms": rooms("second", |nth| 3000 - nth),
+        },
+    };
+
+    let mut number_of_sorts = 0;
+
+    while let Ok(batch) = timeout(Duration::from_secs(1), batches.recv()).await {
+        let batch = batch.unwrap();
+
+        // `Set` updates a room in place, everything else moves rooms.
+        if batch.iter().any(|diff| !matches!(diff, VectorDiff::Set { .. })) {
+            number_of_sorts += 1;
+        }
+
+        batch.into_iter().for_each(|diff| diff.apply(&mut list));
+    }
+
+    assert_eq!(list[0].room_id(), "!r0:bar.org");
+    assert_eq!(list[11].room_id(), "!r11:bar.org");
+
+    // One batch for the sync itself, one for the latest events.
+    assert!(
+        number_of_sorts <= 2,
+        "one sync with new messages in {NUMBER_OF_ROOMS} rooms moved rooms in \
+         {number_of_sorts} separate batches"
+    );
 
     Ok(())
 }
