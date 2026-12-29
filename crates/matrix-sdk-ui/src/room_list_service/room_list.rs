@@ -197,7 +197,8 @@ impl RoomList {
 
 /// This function remembers the current state of the unfiltered room list, so it
 /// knows where all rooms are. When the receiver is triggered, a Set operation
-/// for the room position is inserted to the stream.
+/// for the room position is inserted to the stream. When the receiver lags, a
+/// Set operation is inserted for every room.
 fn merge_stream_and_receiver(
     mut current_values: Vector<RoomListItem>,
     raw_stream: impl Stream<Item = Vec<VectorDiff<Room>>>,
@@ -235,7 +236,7 @@ fn merge_stream_and_receiver(
 
                 update = room_info_notable_update_receiver.recv() => {
                     match update {
-                        Ok(update) => {
+                        update @ (Ok(_) | Err(RecvError::Lagged(_))) => {
                             // Drain every update already sitting in the
                             // channel, so that a burst of updates (e.g. a
                             // batch of freshly computed latest events, or the
@@ -250,7 +251,16 @@ fn merge_stream_and_receiver(
                                 }
                             };
 
-                            add(update);
+                            // The updates dropped by a lag are unknown: every
+                            // room must then be refreshed.
+                            let mut lagged = false;
+
+                            if let Err(RecvError::Lagged(n)) = update {
+                                error!(number_of_missed_updates = n, "Lag when receiving room info notable update");
+                                lagged = true;
+                            } else if let Ok(update) = update {
+                                add(update);
+                            }
 
                             loop {
                                 use broadcast::error::TryRecvError;
@@ -259,6 +269,7 @@ fn merge_stream_and_receiver(
                                     Ok(update) => add(update),
                                     Err(TryRecvError::Lagged(n)) => {
                                         error!(number_of_missed_updates = n, "Lag when receiving room info notable update");
+                                        lagged = true;
                                     }
                                     Err(TryRecvError::Empty | TryRecvError::Closed) => break,
                                 }
@@ -269,10 +280,17 @@ fn merge_stream_and_receiver(
                             // changed as a consequence.
                             let mut indices = BTreeSet::new();
 
-                            for room_id in room_ids {
-                                if let Some(index) = current_values.iter().position(|room| room.room_id() == room_id) {
-                                    current_values[index].refresh_cached_data();
+                            if lagged {
+                                for (index, room) in current_values.iter_mut().enumerate() {
+                                    room.refresh_cached_data();
                                     indices.insert(index);
+                                }
+                            } else {
+                                for room_id in room_ids {
+                                    if let Some(index) = current_values.iter().position(|room| room.room_id() == room_id) {
+                                        current_values[index].refresh_cached_data();
+                                        indices.insert(index);
+                                    }
                                 }
                             }
 
@@ -292,10 +310,6 @@ fn merge_stream_and_receiver(
                             error!("Cannot receive room info notable updates because the sender has been closed");
 
                             break;
-                        }
-
-                        Err(RecvError::Lagged(n)) => {
-                            error!(number_of_missed_updates = n, "Lag when receiving room info notable update");
                         }
                     }
                 }
