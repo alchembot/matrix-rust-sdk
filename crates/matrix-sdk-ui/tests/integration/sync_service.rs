@@ -24,10 +24,13 @@ use assert_matches::assert_matches;
 use matrix_sdk::{assert_next_matches_with_timeout, test_utils::mocks::MatrixMockServer};
 use matrix_sdk_test::async_test;
 use matrix_sdk_ui::sync_service::{State, SyncService};
-use ruma::presence::PresenceState;
+use ruma::{presence::PresenceState, room_id};
 use serde_json::json;
 use stream_assert::{assert_next_matches, assert_pending};
-use tokio::{sync::Notify, time::timeout};
+use tokio::{
+    sync::{Notify, mpsc::unbounded_channel},
+    time::timeout,
+};
 use wiremock::{Match as _, Mock, MockGuard, MockServer, Request, ResponseTemplate};
 
 use crate::sliding_sync::{
@@ -536,4 +539,71 @@ async fn assert_expired_session_restarts(expired_conn_id: &'static str, offline_
 
     // The session restarted without ever leaving the running state.
     assert_pending!(states);
+}
+
+#[async_test]
+async fn test_sync_service_expired_session_keeps_room_subscriptions() {
+    let mock_server = MatrixMockServer::new().await;
+    let client = mock_server.client_builder().build().await;
+
+    let sync_service = SyncService::builder(client).build().await.unwrap();
+    let mut states = sync_service.state();
+
+    // The app subscribes to the room it shows.
+    let room_id = room_id!("!r0:bar.org");
+    sync_service.room_list_service().set_room_subscriptions(&[room_id]).await;
+
+    let (sender, mut room_list_requests) = unbounded_channel();
+
+    Mock::given(SlidingSyncMatcher)
+        .respond_with(move |request: &Request| {
+            let body: serde_json::Value = request.body_json().unwrap();
+
+            if body["conn_id"] == "room-list" {
+                let has_pos = request.url.query_pairs().any(|(key, _)| key == "pos");
+                let is_subscribed = body["room_subscriptions"].get(room_id.as_str()).is_some();
+                let _ = sender.send((has_pos, is_subscribed));
+
+                // The session expires as soon as it is used.
+                if has_pos {
+                    return ResponseTemplate::new(400).set_body_json(json!({
+                        "errcode": "M_UNKNOWN_POS",
+                        "error": "Unknown position",
+                    }));
+                }
+            }
+
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "pos": "1" }))
+                .set_delay(Duration::from_millis(50))
+        })
+        .mount(&mock_server)
+        .await;
+
+    sync_service.start().await;
+    assert_next_matches!(states, State::Running);
+
+    let mut next_request = async || {
+        timeout(Duration::from_secs(2), room_list_requests.recv())
+            .await
+            .expect("no room list request")
+            .unwrap()
+    };
+
+    // The first request opens the session, with the subscription.
+    assert_eq!(next_request().await, (false, true));
+
+    // The second one uses the session, and is told that it has expired.
+    let (has_pos, _) = next_request().await;
+    assert!(has_pos);
+
+    // The third one opens a new session.
+    let (has_pos, is_subscribed) = next_request().await;
+    assert!(!has_pos);
+
+    // The app has not been told to subscribe again…
+    assert_pending!(states);
+
+    // … so the new session must still have the subscription.
+    assert!(is_subscribed, "the room subscription is lost when the session expires");
 }
