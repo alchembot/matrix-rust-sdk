@@ -811,6 +811,16 @@ impl VerificationRequest {
         content: OutgoingContent,
         other_device_id: DeviceIdOrAllDevices,
     ) -> Option<(Sas, OutgoingVerificationRequest)> {
+        // The other side's start may have been processed while we were creating our
+        // SAS. We haven't sent our start yet, so keep the SAS that is in progress. One
+        // in the `Created` state is our own, and not accepted yet.
+        if self.verification_cache.get_sas(sas.other_user_id(), sas.flow_id().as_str()).is_some_and(
+            |old| !matches!(old.state(), SasState::Created { .. } | SasState::Cancelled(_)),
+        ) {
+            info!("Not starting a SAS verification, the request already has one in progress.");
+            return None;
+        }
+
         // We may have previously started QR verification and generated a QR
         // code. If we now switch to SAS flow, the previous verification has to
         // be replaced
@@ -856,6 +866,10 @@ impl VerificationRequest {
     }
 
     /// Transition from this verification request into a SAS verification flow.
+    ///
+    /// Returns `None` if the request already has one in progress, for example
+    /// because the other side started it. That one is part of the request's
+    /// [`VerificationRequest::state`].
     #[instrument(skip(self), fields(flow_id=self.flow_id.as_str()))]
     pub async fn start_sas(
         &self,
@@ -1930,7 +1944,7 @@ mod tests {
         drop(lock);
 
         receive_start.await.unwrap();
-        start_sas.await.unwrap();
+        assert!(start_sas.await.unwrap().is_none());
 
         assert_let!(
             VerificationRequestState::Transitioned {
@@ -1939,6 +1953,10 @@ mod tests {
             } = alice_request.state()
         );
         assert!(!alice_sas.is_cancelled(), "Both starts of the same request were cancelled");
+
+        // Nor does a call after Bob's start was processed cancel it.
+        assert!(alice_request.start_sas().await.unwrap().is_none());
+        assert!(!alice_sas.is_cancelled());
     }
 
     #[async_test]

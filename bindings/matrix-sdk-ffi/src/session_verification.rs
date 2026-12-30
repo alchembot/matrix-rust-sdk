@@ -214,6 +214,12 @@ impl SessionVerificationController {
                     self.sas_cancel_info.clone(),
                 ));
             }
+            // The other side's start was processed during the call.
+            Ok(None)
+                if matches!(
+                    verification_request.state(),
+                    VerificationRequestState::Transitioned { .. }
+                ) => {}
             _ => {
                 if let Some(delegate) = Self::current_delegate(&self.delegate) {
                     delegate.did_fail()
