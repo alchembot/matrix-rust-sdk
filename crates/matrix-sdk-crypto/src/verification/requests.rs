@@ -1667,9 +1667,10 @@ struct Done {}
 #[cfg(test)]
 mod tests {
 
-    use std::time::Duration;
+    use std::{pin::pin, time::Duration};
 
     use assert_matches::assert_matches;
+    use futures_util::FutureExt;
     #[cfg(feature = "qrcode")]
     use matrix_sdk_qrcode::QrVerificationData;
     use matrix_sdk_test::async_test;
@@ -1899,6 +1900,45 @@ mod tests {
         assert!(!alice_sas.is_cancelled());
         assert!(alice_sas.started_from_request());
         assert!(bob_sas.started_from_request());
+    }
+
+    /// The other device's start is processed while our `start_sas()` is waiting
+    /// for the store: it has seen the request as `Ready`, but has not created
+    /// our SAS yet.
+    #[async_test]
+    async fn test_receiving_a_start_during_start_sas() {
+        let (alice, alice_store, bob, bob_store) = setup_stores().await;
+
+        // Set up the pair of verification requests
+        let bob_request = build_test_request(&bob_store, alice_id(), None);
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(&alice_request, DeviceData::from_account(&alice), &bob_request, None);
+
+        // Bob starts the SAS flow
+        let (_, request) = bob_request.start_sas().await.unwrap().unwrap();
+        let content: OutgoingContent = request.try_into().unwrap();
+        let content = StartContent::try_from(&content).unwrap();
+
+        // Both calls on Alice's side need this lock. It is handed out in the order
+        // in which they asked for it, so Bob's start is processed first.
+        let lock = alice_store.private_identity.lock().await;
+        let mut receive_start = pin!(alice_request.receive_start(bob.user_id(), &content));
+        let mut start_sas = pin!(alice_request.start_sas());
+        assert!(receive_start.as_mut().now_or_never().is_none());
+        assert!(start_sas.as_mut().now_or_never().is_none());
+        assert!(alice_request.is_ready());
+        drop(lock);
+
+        receive_start.await.unwrap();
+        start_sas.await.unwrap();
+
+        assert_let!(
+            VerificationRequestState::Transitioned {
+                verification: Verification::SasV1(alice_sas),
+                ..
+            } = alice_request.state()
+        );
+        assert!(!alice_sas.is_cancelled(), "Both starts of the same request were cancelled");
     }
 
     #[async_test]
