@@ -43,18 +43,15 @@ struct Test {
     event_receiver: tokio::sync::oneshot::Receiver<Raw<AnySyncTimelineEvent>>,
 }
 
-/// Sets up the shared-history scenario up to the point where Bob has joined the
-/// room and the bundle info to-device event is ready to be delivered.
-///
-/// Both tests below share this identical preamble:
+/// Sets up the shared-history scenario up to the point where Bob has been
+/// invited and the bundle info to-device event is ready to be delivered:
 ///
 /// - Server + Alice + Bob clients created
 /// - E2EE identities exchanged
 /// - Alice creates an encrypted room and sends a message
 /// - Alice invites Bob, triggering key bundle upload
-/// - Bob syncs the invite and joins
-/// - Bundle details are verified
-async fn setup_shared_history(
+/// - Bob syncs the invite
+async fn setup_shared_history_invited(
     bob_builder_fn: impl FnOnce(matrix_sdk::ClientBuilder) -> matrix_sdk::ClientBuilder,
 ) -> Test {
     let room_id = room_id!("!test:localhost");
@@ -168,10 +165,23 @@ async fn setup_shared_history(
 
     let bob_room = bob.get_room(room_id).expect("Bob should have access to the invited room");
 
-    matrix_mock_server.mock_room_join(room_id).ok().mock_once().named("join").mount().await;
-    bob_room.join().await.expect("Bob should be able to join the room");
+    let bundle_info = bundle_info.await;
 
-    let details = bob
+    Test { matrix_mock_server, alice, bob, bob_room, event_id, bundle, bundle_info, event_receiver }
+}
+
+/// Like [`setup_shared_history_invited`], and then Bob joins the room.
+async fn setup_shared_history(
+    bob_builder_fn: impl FnOnce(matrix_sdk::ClientBuilder) -> matrix_sdk::ClientBuilder,
+) -> Test {
+    let room_id = room_id!("!test:localhost");
+    let test = setup_shared_history_invited(bob_builder_fn).await;
+
+    test.matrix_mock_server.mock_room_join(room_id).ok().mock_once().named("join").mount().await;
+    test.bob_room.join().await.expect("Bob should be able to join the room");
+
+    let details = test
+        .bob
         .get_pending_key_bundle_details_for_room(room_id)
         .await
         .expect("Bob should be able to get the pending key bundle details for the room")
@@ -179,13 +189,11 @@ async fn setup_shared_history(
 
     assert_eq!(
         details.inviter,
-        alice.user_id().unwrap(),
+        test.alice.user_id().unwrap(),
         "We should have recorded that Alice has invited us"
     );
 
-    let bundle_info = bundle_info.await;
-
-    Test { matrix_mock_server, alice, bob, bob_room, event_id, bundle, bundle_info, event_receiver }
+    test
 }
 
 #[async_test]
