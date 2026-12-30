@@ -26,6 +26,7 @@ use ruma::{
 };
 use tempfile::tempdir;
 use tokio::time::{sleep, timeout};
+use wiremock::{Request, ResponseTemplate};
 
 /// Helper struct to collect test data together.
 struct Test {
@@ -288,6 +289,67 @@ async fn test_shared_history_out_of_order() {
         "It's a secret to everybody",
         "The decrypted event should match the message Alice has sent"
     );
+}
+
+/// The key bundle arrives before Bob accepts the invite, and the caller of
+/// `join()` stops waiting once the room is joined but before the bundle has
+/// been downloaded (as a UI does when it navigates away from its join screen).
+/// The bundle should still be imported, without restarting the client.
+#[async_test]
+async fn test_shared_history_join_future_dropped_during_import() {
+    let room_id = room_id!("!test:localhost");
+
+    let Test { matrix_mock_server, bob, bob_room, bundle, bundle_info, .. } =
+        setup_shared_history_invited(|builder| builder).await;
+
+    // Bob receives the bundle info while still invited.
+    matrix_mock_server
+        .mock_sync()
+        .ok_and_run(&bob, |builder| {
+            builder.add_to_device_event(
+                bundle_info
+                    .deserialize_as()
+                    .expect("We should be able to deserialize the bundle info"),
+            );
+        })
+        .await;
+
+    let mut room_key_stream = bob
+        .encryption()
+        .room_keys_received_stream()
+        .await
+        .expect("We should be able to listen to received room keys");
+
+    // The response is delayed so that the import can't complete before the join
+    // future is dropped.
+    let (download_started_sender, mut download_started) = tokio::sync::mpsc::unbounded_channel();
+    matrix_mock_server
+        .mock_authed_media_download()
+        .expect_any_access_token()
+        .with_delay(Duration::from_millis(500))
+        .respond_with(move |_req: &Request| {
+            let _ = download_started_sender.send(());
+            ResponseTemplate::new(200).set_body_raw(bundle.clone(), "application/octet-stream")
+        })
+        .named("media_download")
+        .mount()
+        .await;
+    matrix_mock_server.mock_room_join(room_id).ok().mock_once().named("join").mount().await;
+
+    // Bob joins, but the caller drops the join future once the bundle is being
+    // downloaded, if it hasn't completed by then.
+    tokio::select! {
+        // Don't poll the join again once the download has started.
+        biased;
+        _ = download_started.recv() => {}
+        result = bob_room.join() => {
+            result.expect("Bob should be able to join the room");
+        }
+    }
+    assert_eq!(bob_room.state(), matrix_sdk::RoomState::Joined, "The room should be joined");
+
+    // The bundle is imported anyway.
+    assert_next_matches_with_timeout!(room_key_stream, 5000, Ok(room_key_infos) => assert_eq!(room_key_infos.len(), 1));
 }
 
 #[cfg(feature = "sqlite")]
