@@ -4954,4 +4954,72 @@ mod tests {
         assert_let!(Ok(supported) = client.is_mutual_rooms_api_supported().await);
         assert!(supported);
     }
+
+    /// The listener of [`Client::subscribe_to_room_info`] must still be called
+    /// after more rooms were updated at once than the channel can hold.
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_subscribe_to_room_info_survives_a_lag() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+        use matrix_sdk_test::{JoinedRoomBuilder, event_factory::EventFactory};
+        use ruma::{RoomId, room_id, user_id};
+        use tokio::{sync::mpsc, time::timeout};
+
+        use crate::room::{RoomInfoListener, room_info::RoomInfo};
+
+        struct Listener(mpsc::UnboundedSender<()>);
+
+        impl RoomInfoListener for Listener {
+            fn call(&self, _room_info: RoomInfo) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let server = MatrixMockServer::new().await;
+        let sdk_client = server
+            .client_builder()
+            .on_builder(|builder| {
+                builder.cross_process_store_config(CrossProcessLockConfig::SingleProcess)
+            })
+            .build()
+            .await;
+        let client = super::Client::new(sdk_client.clone(), None, None, None).await.unwrap();
+
+        let room_id = room_id!("!a:example.org");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@alice:example.org"));
+        server.sync_joined_room(&sdk_client, room_id).await;
+
+        let (sender, mut calls) = mpsc::unbounded_channel();
+        let _handle = client
+            .subscribe_to_room_info(room_id.to_string(), Box::new(Listener(sender)))
+            .await
+            .unwrap();
+        calls.try_recv().expect("the listener must be called with the initial room info");
+
+        // Many other rooms are updated by a single sync response. The
+        // subscription can't run in the meantime, so it lags.
+        server
+            .mock_sync()
+            .ok_and_run(&sdk_client, |builder| {
+                for i in 0..600 {
+                    let room_id = RoomId::parse(format!("!other{i}:example.org")).unwrap();
+                    builder.add_joined_room(JoinedRoomBuilder::new(&room_id));
+                }
+            })
+            .await;
+
+        // Then the room gets a name.
+        server
+            .sync_room(
+                &sdk_client,
+                JoinedRoomBuilder::new(room_id).add_state_event(f.room_name("New name")),
+            )
+            .await;
+
+        timeout(Duration::from_secs(5), calls.recv())
+            .await
+            .expect("the listener must be called for the new name")
+            .expect("the subscription must not end");
+    }
 }
