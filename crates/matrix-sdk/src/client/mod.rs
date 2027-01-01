@@ -1730,7 +1730,9 @@ impl Client {
                 // Wait for an update.
                 // Either it arrived while sleeping (the `Recv` future will resolve immediately),
                 // or it will arrive in the future.
-                if update_receiver.recv().await.is_err() {
+                // If the receiver lagged, the channel is still open, and no update is needed to
+                // re-compute the total.
+                if let Err(broadcast::error::RecvError::Closed) = update_receiver.recv().await {
                     break;
                 }
 
