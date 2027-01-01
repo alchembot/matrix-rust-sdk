@@ -4827,7 +4827,7 @@ pub(crate) mod tests {
         CrossProcessLockConfig, MappedCrossProcessLockState,
     };
     use ruma::{
-        MilliSecondsSinceUnixEpoch, RoomId, ServerName, UserId,
+        MilliSecondsSinceUnixEpoch, OwnedRoomId, RoomId, ServerName, UserId,
         api::{
             FeatureFlag, MatrixVersion,
             client::{
@@ -7512,6 +7512,48 @@ pub(crate) mod tests {
             .await;
 
         assert_next_eq_with_timeout!(stream, 6, 300 ms);
+        assert_pending!(stream);
+    }
+
+    #[async_test]
+    async fn test_observe_total_unread_notifications_after_a_sync_with_many_rooms() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let f = EventFactory::new();
+
+        let mut stream =
+            pin!(client.observe_total_unread_notifications(Duration::from_millis(100)));
+
+        assert_next_eq_with_timeout!(stream, 0);
+        assert_pending!(stream);
+
+        // Receive more rooms in a single sync than the channel of the room info
+        // notable updates can hold (500).
+        server
+            .mock_sync()
+            .ok_and_run(&client, |sync_builder| {
+                for nth in 0..600 {
+                    let room_id = OwnedRoomId::try_from(format!("!r{nth}:localhost")).unwrap();
+                    sync_builder.add_joined_room(JoinedRoomBuilder::new(room_id));
+                }
+            })
+            .await;
+
+        // The total is still 0, so nothing is emitted, but the stream goes on.
+        assert!(
+            timeout(Duration::from_millis(300), stream.next()).await.is_err(),
+            "the stream must not end"
+        );
+
+        // A later change of the total is emitted.
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::default().add_account_data(f.marked_unread(true)),
+            )
+            .await;
+
+        assert_next_eq_with_timeout!(stream, 1, 300 ms);
         assert_pending!(stream);
     }
 }
