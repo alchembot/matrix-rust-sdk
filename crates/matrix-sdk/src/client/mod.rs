@@ -7558,4 +7558,38 @@ pub(crate) mod tests {
         assert_next_eq_with_timeout!(stream, 1, 300 ms);
         assert_pending!(stream);
     }
+
+    #[async_test]
+    async fn test_observe_total_unread_notifications_with_a_change_right_after_a_report() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let f = EventFactory::new();
+
+        let mut stream =
+            pin!(client.observe_total_unread_notifications(Duration::from_millis(100)));
+
+        assert_next_eq_with_timeout!(stream, 0);
+
+        // The total changes before the stream is polled again after its first
+        // report.
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::default().add_account_data(f.marked_unread(true)),
+            )
+            .await;
+
+        assert_next_eq_with_timeout!(stream, 1, 300 ms);
+
+        // The same after a later report.
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::default().add_account_data(f.marked_unread(false)),
+            )
+            .await;
+
+        assert_next_eq_with_timeout!(stream, 0, 300 ms);
+        assert_pending!(stream);
+    }
 }
