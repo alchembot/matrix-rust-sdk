@@ -1721,9 +1721,6 @@ impl Client {
             //  reasons can cause the unread notifications to change and it's not always
             //  clear when this can happen. So let's not filter them *yet*.
             loop {
-                // Drain all updates.
-                while update_receiver.try_recv().is_ok() {}
-
                 // Wait `min_interval`.
                 sleep(min_interval).await;
 
@@ -1735,6 +1732,11 @@ impl Client {
                 if let Err(broadcast::error::RecvError::Closed) = update_receiver.recv().await {
                     break;
                 }
+
+                // Drain all the other updates. This must happen before re-computing the total: an
+                // update that arrives later might not be part of it, and has to trigger another
+                // computation.
+                while update_receiver.try_recv().is_ok() {}
 
                 // When we got an update, re-compute the total.
                 let next = this.total_unread_notifications();
