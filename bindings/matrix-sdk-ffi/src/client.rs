@@ -2868,9 +2868,12 @@ impl Client {
             let client = self.inner.clone();
             let mut receiver = client.room_info_notable_update_receiver();
             async move {
-                while let Ok(room_update) = receiver.recv().await {
-                    if room_update.room_id != room_id {
-                        continue;
+                loop {
+                    match receiver.recv().await {
+                        Ok(room_update) if room_update.room_id != room_id => continue,
+                        // Missed updates may have been about this room too.
+                        Ok(_) | Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => break,
                     }
 
                     if let Some(room) = client.get_room(&room_id)
@@ -4997,17 +5000,26 @@ mod tests {
             .unwrap();
         calls.try_recv().expect("the listener must be called with the initial room info");
 
-        // Many other rooms are updated by a single sync response. The
-        // subscription can't run in the meantime, so it lags.
+        // The room and many others are updated by a single sync response. The
+        // subscription can't run in the meantime, so it lags. The update of the
+        // room is sent first, so it is among the missed ones.
         server
             .mock_sync()
             .ok_and_run(&sdk_client, |builder| {
+                builder.add_joined_room(
+                    JoinedRoomBuilder::new(room_id).add_state_event(f.room_topic("New topic")),
+                );
                 for i in 0..600 {
                     let room_id = RoomId::parse(format!("!other{i}:example.org")).unwrap();
                     builder.add_joined_room(JoinedRoomBuilder::new(&room_id));
                 }
             })
             .await;
+
+        timeout(Duration::from_secs(5), calls.recv())
+            .await
+            .expect("the listener must be called for the missed update")
+            .expect("the subscription must not end");
 
         // Then the room gets a name.
         server
