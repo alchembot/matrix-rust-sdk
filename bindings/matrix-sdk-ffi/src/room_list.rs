@@ -145,6 +145,14 @@ impl RoomListService {
         Ok(())
     }
 
+    async fn add_room_subscriptions(&self, room_ids: Vec<String>) -> Result<(), RoomListError> {
+        let room_ids = parse_room_ids(room_ids)?;
+
+        self.inner.add_room_subscriptions(&borrow_room_ids(&room_ids)).await;
+
+        Ok(())
+    }
+
     fn remove_room_subscriptions(&self, room_ids: Vec<String>) -> Result<(), RoomListError> {
         let room_ids = parse_room_ids(room_ids)?;
 

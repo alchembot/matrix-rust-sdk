@@ -521,6 +521,28 @@ impl RoomListService {
         )
     }
 
+    /// Subscribe to `room_ids`, keeping the existing room subscriptions.
+    ///
+    /// All callers share one set of subscriptions: a later call to
+    /// [`Self::set_room_subscriptions`] still drops the rooms added here, and
+    /// [`Self::remove_room_subscriptions`] removes a room for every caller.
+    ///
+    /// Like [`Self::set_room_subscriptions`], the latest events of these rooms
+    /// are listened to.
+    pub async fn add_room_subscriptions(&self, room_ids: &[&RoomId]) {
+        // Read the state before the await: the state machine can drift
+        // meanwhile.
+        let cancel_in_flight_request = self.must_cancel_in_flight_request();
+
+        self.listen_to_latest_events(room_ids).await;
+
+        self.sliding_sync.add_room_subscriptions(
+            room_ids,
+            Some(room_subscription_settings()),
+            cancel_in_flight_request,
+        )
+    }
+
     /// Remove the room subscriptions of `room_ids`.
     ///
     /// The latest events of these rooms are still listened to.
